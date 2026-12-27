@@ -232,3 +232,28 @@ def test_window_stays_usable_during_a_backup(bench, window):
     assert w.restore.tree.currentItem().path.endswith("b.txt") and w.restore.go.isEnabled()
     run(w, w.go)
     assert "photos/p.jpg" in bench.names(bench.engine.snapshots()[0]["id"])
+
+
+def test_progress_text():
+    from snapkeeper.ui.common import progress_text
+    gb = 1 << 30
+    msg = {"drive": "Green", "percent_done": 0.11, "bytes_done": 3.4 * gb, "total_bytes": 32 * gb,
+           "seconds_remaining": 30000, "room": 1.9 * gb, "first": True}
+    text, warning = progress_text(msg)
+    assert text == ("Backing up to Green: 11% done  ·  3.4 GB of the 32.0 GB in the chosen folders "
+                    "processed  ·  about 8 hours left  ·  1.9 GB of room left on the drive")
+    assert "won't fit: 28.6 GB still to go" in warning
+    assert not progress_text({**msg, "first": False})[1]
+    assert not progress_text({**msg, "room": 40 * gb})[1]
+    assert progress_text({"percent_done": 0.5, "bytes_restored": gb, "total_bytes": 2 * gb}) == (
+        "Restoring: 50% done  ·  1.0 GB of 2.0 GB restored", "")
+
+
+def test_progress_reports_room(bench):
+    for i in range(6):
+        (bench.src / f"docs/big{i}.bin").write_bytes(os.urandom(60_000_000))
+    bench.include("docs")
+    drive, _ = bench.new_drive()
+    seen = []
+    bench.engine.backup(drive, seen.append)
+    assert seen and seen[-1]["first"] and seen[-1]["room"] == 45 * (1 << 30)

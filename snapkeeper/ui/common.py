@@ -24,6 +24,35 @@ def size_text(n):
         n /= 1024
 
 
+def time_left(seconds):
+    minutes = int(seconds) // 60 + 1
+    if minutes < 60:
+        return f"about {minutes} min left"
+    hours = round(minutes / 60)
+    return f"about {hours} hour{'s' if hours > 1 else ''} left"
+
+
+def progress_text(msg):
+    """(text, warning) for a progress report from a backup or restore."""
+    done, total = msg.get("percent_done", 0), msg.get("total_bytes")
+    drive = msg.get("drive")
+    parts = [f"{'Backing up to ' + drive if drive else 'Restoring'}: {done:.0%} done"]
+    moved = msg.get("bytes_done", msg.get("bytes_restored")) or 0
+    if total:
+        parts.append(f"{size_text(moved)} of the {size_text(total)} in the chosen folders "
+                     "processed" if drive else f"{size_text(moved)} of {size_text(total)} restored")
+    if msg.get("seconds_remaining"):
+        parts.append(time_left(msg["seconds_remaining"]))
+    room, warning = msg.get("room"), ""
+    if room is not None:
+        parts.append(f"{size_text(room)} of room left on the drive")
+        # Later backups skip unchanged files, so this only holds for a first one.
+        if msg.get("first") and total and total - moved > room:
+            warning = (f"This probably won't fit: {size_text(total - moved)} still to go. "
+                       "Cancel, then choose fewer folders on the Drives tab.")
+    return "  ·  ".join(parts), warning
+
+
 def date_text(iso):
     if not iso:
         return ""

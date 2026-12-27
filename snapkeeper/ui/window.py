@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QMa
 
 from .. import health, schedule
 from ..engine import CANCELLED, OK
-from .common import RED, YELLOW, Jobs, Sizes, date_text, size_text
+from .common import RED, YELLOW, Jobs, Sizes, date_text, progress_text
 from .drives import DrivesTab
 from .folders import FoldersTab
 from .history import HistoryTab
@@ -155,7 +155,7 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def plain_status(self):
-        return html.unescape(re.sub("<[^>]*>", "", self.status.text()))
+        return html.unescape(re.sub("<[^>]*>", "", self.status.text().replace("<br>", "\n")))
 
     def _rules_changed(self):
         self.drives.refresh()
@@ -278,15 +278,10 @@ class MainWindow(QMainWindow):
         done = msg.get("percent_done", 0)
         self.bar.setRange(0, 1000)
         self.bar.setValue(int(done * 1000))
-        text = f"{done:.0%}"
-        if msg.get("drive"):
-            text = f"Backing up to {msg['drive']}: {text}"
-        moved = msg.get("bytes_done", msg.get("bytes_restored"))
-        if msg.get("total_bytes"):
-            text += f", {size_text(moved or 0)} of {size_text(msg['total_bytes'])}"
-        left = msg.get("seconds_remaining")
-        if left:
-            text += f", about {left // 60 + 1} min left"
+        text, warning = progress_text(msg)
+        text = html.escape(text)
+        if warning:
+            text += f"<br><b style='color:{RED}'>{html.escape(warning)}</b>"
         if not self.jobs.cancel.is_set():
             self.status.setText(text)
 

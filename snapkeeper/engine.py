@@ -250,6 +250,9 @@ class Engine:
             if not sources:
                 raise EngineError("None of the chosen folders exist any more.")
             restic.unlock_stale()
+            # For the progress report: room left, and whether everything is new.
+            extra = {"first": not self.db.one(
+                "SELECT 1 FROM snapshots WHERE drive_id=?", drive_id)}
 
             def stop_check():
                 if cancel is not None and cancel.is_set():
@@ -258,6 +261,7 @@ class Engine:
                     total, free = self.volumes.usage(root)
                 except OSError:
                     return UNPLUGGED
+                extra["room"] = max(0, free - self.reserve(total))
                 return FULL if free < self.reserve(total) else None
 
             reason = stop_check()
@@ -275,7 +279,7 @@ class Engine:
                 elif kind == "summary":
                     summary.update(msg)
                 elif kind == "status" and progress:
-                    progress(msg)
+                    progress({**msg, **extra})
 
             patterns = rules.exclude_patterns(sources)
             own = norm(Path(root).absolute() / drives.FOLDER)
