@@ -238,15 +238,14 @@ def test_progress_text():
     from snapkeeper.ui.common import progress_text
     gb = 1 << 30
     msg = {"drive": "Green", "percent_done": 0.11, "bytes_done": 3.4 * gb, "total_bytes": 32 * gb,
-           "seconds_remaining": 30000, "room": 1.9 * gb, "first": True}
+           "room": 1.9 * gb, "first": True}
     text, warning = progress_text(msg)
-    assert text == ("Backing up to Green: 11% done  ·  3.4 GB of the 32.0 GB in the chosen folders "
-                    "processed  ·  about 8 hours left  ·  1.9 GB of room left on the drive")
+    assert text == "Backup size: 32.0 GB  ·  11% complete  ·  Room left on Green: 1.9 GB"
     assert "won't fit: 28.6 GB still to go" in warning
     assert not progress_text({**msg, "first": False})[1]
     assert not progress_text({**msg, "room": 40 * gb})[1]
     assert progress_text({"percent_done": 0.5, "bytes_restored": gb, "total_bytes": 2 * gb}) == (
-        "Restoring: 50% done  ·  1.0 GB of 2.0 GB restored", "")
+        "Restore size: 2.0 GB  ·  50% complete", "")
 
 
 def test_progress_reports_room(bench):
