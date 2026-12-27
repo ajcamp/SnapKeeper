@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from . import autostart, firstrun
 from .engine import Engine
+from .helper import Helper
 from .ui.tray import Tray
 from .ui.window import MainWindow
 
@@ -75,7 +76,7 @@ def main():
         QMessageBox.critical(None, "SnapKeeper", f"Something went wrong:\n\n{exc}\n\n"
                              f"Details are in {data / 'errors.log'}")
     sys.excepthook = crashed
-    engine = Engine(data)
+    engine = Engine(data, helper=Helper())
     firstrun.apply(engine)
     window = MainWindow(engine)
     if QSystemTrayIcon.isSystemTrayAvailable() or hidden:

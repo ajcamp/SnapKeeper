@@ -202,3 +202,33 @@ def test_first_run_rules(bench, tmp_path):
     e.set_rule(disk / "Mystery", "exclude")
     firstrun.apply(e, disk, home)       # only ever applies once
     assert e.undecided() == [str(home / "Projects")]
+
+
+def test_window_stays_usable_during_a_backup(bench, window):
+    w = window
+    bench.include("docs")
+    drive, root = bench.new_drive()
+    bench.backup(drive)
+    for i in range(6):
+        (bench.src / f"docs/big{i}.bin").write_bytes(os.urandom(60_000_000))
+    w.refresh()
+    w.restore.search.setText("b.txt")
+    w.restore.refresh()
+    w.go.click()
+    assert w.jobs.busy
+    wait(w, lambda: bench.engine.db.one("SELECT 1 FROM runs WHERE status='running'"))
+    time.sleep(1)                   # the backup has read its folder list
+    # Look something up, and change what is included.
+    w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
+    assert w.restore.dates.topLevelItemCount() == 1
+    assert not w.restore.go.isEnabled() and "once the current job" in w.restore.note.text()
+    assert w.folders.isEnabled() and w.drives.group.isEnabled() and not w.drives.new.isEnabled()
+    pick(w.folders, bench.src / "photos")
+    w.folders.include.click()
+    w.tick()
+    assert w.jobs.busy, "finished too soon to test anything"
+    wait(w, lambda: not w.jobs.busy)
+    assert all(n.startswith("docs/") for n in bench.names(bench.engine.snapshots()[0]["id"]))
+    assert w.restore.tree.currentItem().path.endswith("b.txt") and w.restore.go.isEnabled()
+    run(w, w.go)
+    assert "photos/p.jpg" in bench.names(bench.engine.snapshots()[0]["id"])

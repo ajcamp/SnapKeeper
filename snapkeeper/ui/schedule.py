@@ -1,17 +1,18 @@
 """Schedule tab: when backups run by themselves."""
 from PySide6.QtCore import QTime
 from PySide6.QtWidgets import (QCheckBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
-                               QTimeEdit, QVBoxLayout, QWidget)
+                               QMessageBox, QTimeEdit, QVBoxLayout, QWidget)
 
 from .. import autostart, schedule
+from ..helper import HelperError
 from ..health import now
 from .common import RED
 
 
 class ScheduleTab(QWidget):
-    def __init__(self, engine):
+    def __init__(self, engine, jobs):
         super().__init__()
-        self.engine = engine
+        self.engine, self.jobs = engine, jobs
         self.connected = {}
         self.on = QCheckBox("Back up every day at")
         self.time = QTimeEdit()
@@ -33,6 +34,13 @@ class ScheduleTab(QWidget):
         box.addSpacing(8)
         box.addWidget(self.startup)
         box.addWidget(self.warning)
+        self.open_files = QCheckBox("Also back up files that are open in other programs")
+        self.open_files.setToolTip("Installs a small helper that reads them from a Windows shadow "
+                                   "copy. Windows asks for administrator approval once.")
+        self.open_files.setVisible(engine.helper is not None)
+        box.addSpacing(8)
+        box.addWidget(self.open_files)
+        self.open_files.clicked.connect(self._helper)
         self.next = QGroupBox("What happens next")
         self.rows = QFormLayout(self.next)
         outer = QVBoxLayout(self)
@@ -55,12 +63,25 @@ class ScheduleTab(QWidget):
         autostart.enable(on)
         self.refresh()
 
+    def _helper(self, on):
+        def failed(exc):
+            self.refresh()
+            if not isinstance(exc, (HelperError, OSError)):
+                raise exc
+            QMessageBox.warning(self, "SnapKeeper", str(exc))
+        if not self.jobs.run("Waiting for Windows approval",
+                             lambda progress, cancel: self.engine.helper.install(remove=not on),
+                             lambda _: self.refresh(), failed):
+            self.refresh()
+
     def refresh(self, connected=None):
         if connected is not None:
             self.connected = connected
         starts = autostart.enabled()
         self.startup.setChecked(starts)
         self.warning.setVisible(not starts)
+        self.open_files.setChecked(bool(self.engine.helper and self.engine.helper.installed()))
+        self.open_files.setEnabled(not self.jobs.busy)
         self.time.setEnabled(self.on.isChecked())
         while self.rows.rowCount():
             self.rows.removeRow(0)

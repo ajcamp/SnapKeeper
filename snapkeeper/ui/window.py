@@ -60,7 +60,7 @@ class MainWindow(QMainWindow):
         self.folders = FoldersTab(engine, self.sizes)
         self.drives = DrivesTab(engine, self.sizes, self.jobs)
         self.restore = RestoreTab(engine, self.jobs, home)
-        self.schedule = ScheduleTab(engine)
+        self.schedule = ScheduleTab(engine, self.jobs)
         self.history = HistoryTab(engine)
         self.attention = QLabel()
         self.attention.setWordWrap(True)
@@ -109,8 +109,6 @@ class MainWindow(QMainWindow):
         self.judge()
 
     def look_for_drives(self):
-        if self.jobs.busy:
-            return
         connected, clashes = self.engine.connected()
         if connected != self.connected or clashes != self.clashes:
             self.connected, self.clashes = connected, clashes
@@ -133,12 +131,10 @@ class MainWindow(QMainWindow):
 
     def tick(self):
         """Once a minute, and when a drive comes or goes."""
-        if self.jobs.busy:
-            return
         self.schedule.refresh(self.connected)
         self.judge()
         # Leave alone someone who is part way through something.
-        if (time.monotonic() - self.started < SETTLE or QApplication.activeModalWidget()
+        if (self.jobs.busy or time.monotonic() - self.started < SETTLE or QApplication.activeModalWidget()
                 or (self.isActiveWindow() and self.tabs.currentWidget() is self.restore)):
             return
         due = schedule.due(self.engine, self.connected)
@@ -271,9 +267,12 @@ class MainWindow(QMainWindow):
         self.bar.show()
         self.stop.show()
         self.stop.setEnabled(True)
-        for w in (self.go, self.target, self.folders, self.drives):
-            w.setEnabled(False)
-        self.restore.go.setEnabled(False)
+        # Everything else stays usable. A backup has already read its folder
+        # list, so changes made now count from the next one.
+        self.go.setEnabled(False)
+        self.drives.new.setEnabled(False)
+        self.restore.set_connected(self.connected, force=True)
+        self.schedule.refresh()
 
     def _progress(self, msg):
         done = msg.get("percent_done", 0)
@@ -294,8 +293,7 @@ class MainWindow(QMainWindow):
     def _ended(self):
         self.bar.hide()
         self.stop.hide()
-        for w in (self.target, self.folders, self.drives):
-            w.setEnabled(True)
+        self.drives.new.setEnabled(True)
         if self.closing:
             self.close()
             return

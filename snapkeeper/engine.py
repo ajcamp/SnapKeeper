@@ -19,6 +19,7 @@ from .db import Database
 from .drives import DriveError
 from .paths import (escape_pattern, escape_pattern_file, from_restic, is_within,
                     key, norm, to_restic)
+from .helper import Unavailable
 from .restic import INCOMPLETE, Restic, ResticError, Stopped
 from .rules import EXCLUDE, INCLUDE, ONLINE_ONLY, UNDECIDED, Rules
 
@@ -68,11 +69,12 @@ def _under(folder):
 class Engine:
     """One Engine per data folder. Long operations take an exclusive lock."""
 
-    def __init__(self, data_dir, volumes=None, make_restic=Restic):
+    def __init__(self, data_dir, volumes=None, make_restic=Restic, helper=None):
         self.data_dir = Path(data_dir)
         self.db = Database(self.data_dir / "catalog.db")
         self.volumes = volumes or drives.Volumes()
         self.make_restic = make_restic
+        self.helper = helper        # reads open files, if it is installed
         self._busy = threading.Lock()
         self.db.do("UPDATE runs SET status=?, finished=?, message=? WHERE status='running'",
                    INTERRUPTED, _now(), "SnapKeeper or the PC stopped during this run")
@@ -231,14 +233,13 @@ class Engine:
 
     # ---- backup ------------------------------------------------------------
 
-    def backup(self, drive_id, progress=None, cancel=None, shadow_copy=False):
-        """Back up to one drive. shadow_copy also reads files that other
-        programs hold open, but needs administrator rights."""
+    def backup(self, drive_id, progress=None, cancel=None):
+        """Back up to one drive."""
         with self._exclusive(), self._run("backup", drive_id) as out:
             row = self.drive(drive_id)
             if row["status"] == "retired":
                 raise EngineError(f"{row['name']} is retired, so it is never written to.")
-            wanted = self.drive_folders(drive_id)
+            wanted, rules = self.drive_folders(drive_id), self.rules()
             if not wanted:
                 raise EngineError(f"No folders are chosen for {row['name']}.")
             root = self._locate(row)
@@ -276,20 +277,26 @@ class Engine:
                 elif kind == "status" and progress:
                     progress(msg)
 
+            patterns = rules.exclude_patterns(sources)
+            own = norm(Path(root).absolute() / drives.FOLDER)
+            patterns.append(escape_pattern_file(own))   # never back up the backup
+            host, result = socket.gethostname(), None
+            if self.helper and self.helper.installed():
+                try:
+                    result = self.helper.backup(restic.repo, host, sources, patterns, message,
+                                                stop_check, ok=(0, INCOMPLETE))
+                except Unavailable as exc:
+                    out.message = f"Backed up without the helper for open files: {exc}"
             with tempfile.TemporaryDirectory(dir=self.data_dir) as tmp:
                 inc, exc = Path(tmp, "include.txt"), Path(tmp, "exclude.txt")
                 inc.write_text("\n".join(sources) + "\n", "utf-8")
-                patterns = self.rules().exclude_patterns(sources)
-                own = norm(Path(root).absolute() / drives.FOLDER)
-                patterns.append(escape_pattern_file(own))   # never back up the backup
                 exc.write_text("\n".join(patterns) + "\n", "utf-8")
                 args = ["backup", "--verbose=2", "--exclude-cloud-files",
-                        "--host", socket.gethostname(), "--group-by", "host",
+                        "--host", host, "--group-by", "host",
                         "--files-from-verbatim", inc, "--iexclude-file", exc]
-                if shadow_copy:
-                    args.append("--use-fs-snapshot")
-                result = restic.run(*args, on_message=message, stop_check=stop_check,
-                                    ok=(0, INCOMPLETE))
+                if result is None:
+                    result = restic.run(*args, on_message=message, stop_check=stop_check,
+                                        ok=(0, INCOMPLETE))
             out.problems += result.errors
             out.snapshot_id = summary.get("snapshot_id")
             if not out.snapshot_id:

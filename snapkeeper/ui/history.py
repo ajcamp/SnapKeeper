@@ -43,6 +43,9 @@ class HistoryTab(QWidget):
         self.refresh()
 
     def refresh(self):
+        item = self.list.currentItem()
+        # Follow the newest run, unless an older one is being looked at.
+        keep = item.path if item and self.list.indexOfTopLevelItem(item) > 0 else None
         self.list.clear()
         for r in self.engine.runs():
             text, color = STATUS.get(r["status"], (r["status"], GREY))
@@ -52,7 +55,8 @@ class HistoryTab(QWidget):
             row.setIcon(3, self.icons[color])
             row.setData(0, Row.PATH, r["id"])
         if self.list.topLevelItemCount():
-            self.list.setCurrentItem(self.list.topLevelItem(0))
+            rows = [self.list.topLevelItem(i) for i in range(self.list.topLevelItemCount())]
+            self.list.setCurrentItem(next((r for r in rows if r.path == keep), rows[0]))
         self._show()
 
     def _show(self, *_):

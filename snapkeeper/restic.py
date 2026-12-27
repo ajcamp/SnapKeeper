@@ -31,6 +31,40 @@ class Result:
         self.errors = errors    # [(item, message)]
 
 
+class Output:
+    """Sorts restic's JSON output into messages and errors."""
+
+    def __init__(self, on_message=None):
+        self.on_message = on_message
+        self.errors, self.fatal = [], []
+
+    def handle(self, line):
+        line = line.strip()
+        if not line:
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            self.errors.append(("", line))
+            return
+        kind = msg.get("message_type") if isinstance(msg, dict) else None
+        if kind == "exit_error":
+            self.fatal.append(msg.get("message", ""))
+        elif kind == "error":
+            detail = msg.get("error")
+            if isinstance(detail, dict):
+                detail = detail.get("message") or str(detail)
+            self.errors.append((msg.get("item", ""), str(detail or msg.get("message", ""))))
+        elif self.on_message:
+            self.on_message(msg)
+
+    def result(self, code, ok):
+        if code not in ok:
+            text = self.fatal + [f"{i}: {m}" if i else m for i, m in self.errors[:5]]
+            raise ResticError(code, "\n".join(text))
+        return Result(code, self.errors)
+
+
 class Restic:
     def __init__(self, repo, exe=DEFAULT_EXE):
         self.repo = str(repo)
@@ -56,28 +90,8 @@ class Restic:
             creationflags=subprocess.CREATE_NO_WINDOW
             | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
 
-        errors, fatal = [], []
+        output = Output(on_message)
         callback_error = []
-
-        def handle(line):
-            line = line.strip()
-            if not line:
-                return
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                errors.append(("", line))
-                return
-            kind = msg.get("message_type") if isinstance(msg, dict) else None
-            if kind == "exit_error":
-                fatal.append(msg.get("message", ""))
-            elif kind == "error":
-                detail = msg.get("error")
-                if isinstance(detail, dict):
-                    detail = detail.get("message") or str(detail)
-                errors.append((msg.get("item", ""), str(detail or msg.get("message", ""))))
-            elif on_message:
-                on_message(msg)
 
         def pump(stream, handle):
             for line in stream:
@@ -89,7 +103,7 @@ class Restic:
                     callback_error.append(exc)
 
         threads = [threading.Thread(target=pump, args=a, daemon=True)
-                   for a in ((proc.stdout, on_line or handle), (proc.stderr, handle))]
+                   for a in ((proc.stdout, on_line or output.handle), (proc.stderr, output.handle))]
         for t in threads:
             t.start()
         reason = None
@@ -114,10 +128,7 @@ class Restic:
             raise callback_error[0]
         if reason:
             raise Stopped(reason)
-        if proc.returncode not in ok:
-            text = fatal + [f"{i}: {m}" if i else m for i, m in errors[:5]]
-            raise ResticError(proc.returncode, "\n".join(text))
-        return Result(proc.returncode, errors)
+        return output.result(proc.returncode, ok)
 
     def collect(self, *args, **kw):
         """Run and return the list of JSON values printed."""

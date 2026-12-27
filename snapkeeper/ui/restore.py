@@ -79,12 +79,37 @@ class RestoreTab(QWidget):
         box.addLayout(last)
         self.refresh()
 
-    def set_connected(self, connected):
-        if connected != self.connected:
+    def set_connected(self, connected, force=False):
+        if force or connected != self.connected:
             self.connected = connected
             self._picked()
 
+    def _rows(self, parent=None):
+        parent = parent or self.tree.invisibleRootItem()
+        for i in range(parent.childCount()):
+            yield parent.child(i)
+            yield from self._rows(parent.child(i))
+
     def refresh(self):
+        """Read the catalog again, keeping open folders and the selection."""
+        opened = {r.path for r in self._rows() if r.isExpanded()}
+        current = self.tree.currentItem().path if self.tree.currentItem() else None
+        chosen = self.dates.currentItem()
+        chosen = chosen.data(0, Row.PATH)["snapshot_id"] if chosen else None
+        scroll = self.tree.verticalScrollBar().value()
+        self.tree.blockSignals(True)
+        self._list()
+        for row in self._rows():        # rows added by _fill are visited too
+            if row.path in opened:
+                self._fill(row)
+                row.setExpanded(True)
+            if current and row.path == current:
+                self.tree.setCurrentItem(row)
+        self.tree.blockSignals(False)
+        self.tree.verticalScrollBar().setValue(scroll)
+        self._picked(keep=chosen)
+
+    def _list(self):
         self.tree.clear()
         text = self.search.text().strip()
         if text:
@@ -105,8 +130,8 @@ class RestoreTab(QWidget):
             for path, folder in top:
                 self._row(self.tree, path, folder, path)
             if len(top) == 1:
+                self._fill(self.tree.topLevelItem(0))
                 self.tree.topLevelItem(0).setExpanded(True)
-        self._picked()
 
     def _row(self, parent, path, folder, label):
         item = Row(parent, [label])
@@ -121,9 +146,9 @@ class RestoreTab(QWidget):
             for path, folder in self.engine.children(item.path):
                 self._row(item, path, folder, ntpath.basename(path))
 
-    def _picked(self, *_):
+    def _picked(self, *_, keep=None):
         old = self.dates.currentItem()
-        old = old.data(0, Row.PATH)["snapshot_id"] if old else None
+        old = keep or (old.data(0, Row.PATH)["snapshot_id"] if old else None)
         self.dates.clear()
         item = self.tree.currentItem()
         # A whole drive letter can't be restored in one go.
@@ -147,7 +172,9 @@ class RestoreTab(QWidget):
             pick = row.data(0, Row.PATH)
             if pick["drive_id"] in self.connected:
                 name = ntpath.basename(self.tree.currentItem().path)
-                text, ready = f"Ready to restore <b>{name}</b> from {pick['drive_name']}.", True
+                ready = True
+                text = (f"<b>{name}</b> can be restored once the current job finishes."
+                        if self.jobs.busy else f"Ready to restore <b>{name}</b> from {pick['drive_name']}.")
             else:
                 text = f"<b style='color:{RED}'>Please plug in {pick['drive_name']}.</b>"
         self.note.setText(text)
