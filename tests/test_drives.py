@@ -87,7 +87,8 @@ def test_interrupted_run_is_noted(bench):
 
 def test_real_volume_listing_is_safe():
     """Read-only look at this PC: must not fail on an empty card slot."""
-    from snapkeeper.drives import Volumes, connected
+    from snapkeeper.drives import Volumes, connected, on_physical_disk
+    assert on_physical_disk("C:")
     v = Volumes()
     for root in v.roots():
         assert not str(root).upper().startswith("C:")

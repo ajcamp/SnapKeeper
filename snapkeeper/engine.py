@@ -20,7 +20,7 @@ from .drives import DriveError
 from .paths import (escape_pattern, escape_pattern_file, from_restic, is_within,
                     key, norm, to_restic)
 from .restic import INCOMPLETE, Restic, ResticError, Stopped
-from .rules import EXCLUDE, INCLUDE, UNDECIDED, Rules
+from .rules import EXCLUDE, INCLUDE, ONLINE_ONLY, UNDECIDED, Rules
 
 GB = 1 << 30
 
@@ -108,6 +108,24 @@ class Engine:
     def connected(self):
         """({drive id: root}, [problems]) for drives plugged in now."""
         return drives.connected(self.volumes)
+
+    def new_volumes(self):
+        """Plugged-in volumes the catalog doesn't know: [(root, total, free,
+        name if it is already a SnapKeeper drive, else None)]"""
+        known = {r["id"] for r in self.db.all("SELECT id FROM drives")}
+        found = []
+        for root in self.volumes.roots():
+            try:
+                marker = drives.read_marker(root)
+                if not marker or marker["id"] not in known:
+                    found.append((root, *self.volumes.usage(root),
+                                  marker["name"] if marker else None))
+            except (DriveError, OSError):
+                continue
+        return found
+
+    def drives(self):
+        return self.db.all("SELECT * FROM drives ORDER BY status, name")
 
     def drive(self, drive_id):
         row = self.db.one("SELECT * FROM drives WHERE id=?", drive_id)
@@ -302,6 +320,10 @@ class Engine:
         with self.db.transaction() as con:
             con.executemany("DELETE FROM snapshots WHERE id=?",
                             [(i,) for i in known if i not in listed])
+            if known.keys() - listed.keys():
+                con.execute("DELETE FROM versions WHERE drive_id=? AND NOT EXISTS (SELECT 1 "
+                            "FROM snapshots s WHERE s.drive_id=versions.drive_id AND s.seq "
+                            "BETWEEN versions.first AND versions.last)", (drive_id,))
             for sid, snap in listed.items():
                 if sid not in known:
                     s = snap.get("summary") or {}
@@ -345,7 +367,8 @@ class Engine:
                 totals[root][1] += size
 
         restic.files(snap["id"], on_file)
-        for path, size in (own[1] if own else {}).items():
+        added = own[1] if own else {}
+        for path, size in added.items():
             root = root_of(path)
             if root:
                 totals[root][2] += size
@@ -355,13 +378,14 @@ class Engine:
             seq = prev + 1
             con.execute("DROP TABLE IF EXISTS temp.now")
             con.execute("CREATE TEMP TABLE now (path TEXT PRIMARY KEY COLLATE NOCASE, "
-                        "size INTEGER, mtime TEXT) WITHOUT ROWID")
-            con.executemany("INSERT OR REPLACE INTO now VALUES (?,?,?)", files)
+                        "size INTEGER, mtime TEXT, added INTEGER) WITHOUT ROWID")
+            con.executemany("INSERT OR REPLACE INTO now VALUES (?,?,?,?)",
+                            ((*f, added.get(f[0], 0) if own else None) for f in files))
             con.execute("UPDATE versions SET last=? WHERE drive_id=? AND last=? AND EXISTS "
                         "(SELECT 1 FROM now n WHERE n.path=versions.path "
                         "AND n.size=versions.size AND n.mtime=versions.mtime)",
                         (seq, drive_id, prev))
-            con.execute("INSERT INTO versions SELECT ?,path,size,mtime,?,? FROM now n "
+            con.execute("INSERT INTO versions SELECT ?,path,size,mtime,?,?,added FROM now n "
                         "WHERE NOT EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=? "
                         "AND v.path=n.path AND v.last=?)", (drive_id, seq, seq, drive_id, seq))
             con.execute("DROP TABLE now")
@@ -404,6 +428,89 @@ class Engine:
             "JOIN drives d ON d.id=v.drive_id JOIN snapshots s ON s.drive_id=v.drive_id "
             "AND s.seq BETWEEN v.first AND v.last WHERE v.path=? "
             "GROUP BY v.drive_id, v.first ORDER BY epoch DESC", norm(path))
+
+    def children(self, path=None):
+        """[(full path, is_folder)] of what has ever been backed up directly
+        inside path, on any drive. None gives the drive letters. Hops from one
+        child to the next, so big folders below cost nothing."""
+        found = {}
+        low, high = _under(path) if path else ("", "\U0010ffff")
+        for drive in self.db.all("SELECT id FROM drives"):
+            at, op = low, ">="
+            while True:
+                row = self.db.one(f"SELECT path FROM versions WHERE drive_id=? AND path{op}? "
+                                  "AND path<? ORDER BY path LIMIT 1", drive["id"], at, high)
+                if not row:
+                    break
+                full = row["path"]
+                name, below, _ = full[len(low):].partition("\\")
+                child = full[:len(low)] + name
+                if below:
+                    at, op = child + "]", ">="
+                else:
+                    at, op = full, ">"
+                found.setdefault((child.lower(), bool(below)),
+                                 (child + "\\" if below and not path else child, bool(below)))
+        return sorted(found.values(), key=lambda c: (not c[1], c[0].lower()))
+
+    def dates(self, path):
+        """The snapshots that hold path, newest first, for choosing one to
+        restore. A file gets one row per version, a folder one per snapshot."""
+        rows = self.versions(path)
+        if rows:
+            return rows
+        low, high = _under(path)
+        return self.db.all(
+            "SELECT s.id AS snapshot_id, s.time, s.epoch, NULL AS size, d.id AS drive_id, "
+            "d.name AS drive_name FROM snapshots s JOIN drives d ON d.id=s.drive_id "
+            "WHERE EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=s.drive_id AND v.path>=? "
+            "AND v.path<? AND s.seq BETWEEN v.first AND v.last) ORDER BY s.epoch DESC", low, high)
+
+    def folder_stats(self, path):
+        """What the backups hold for a folder: dict with time, drive_name,
+        bytes and added from its newest snapshot, and stored, the space all its
+        versions take on all drives. None if it was never backed up."""
+        low, high = _under(path)
+        best, stored = None, 0
+        for d in self.db.all("SELECT id, name FROM drives"):
+            seq, used = self.db.one("SELECT max(last), sum(added) FROM versions WHERE "
+                                    "drive_id=? AND path>=? AND path<?", d["id"], low, high)
+            if seq is None:
+                continue
+            stored += used or 0
+            snap = self.db.one("SELECT * FROM snapshots WHERE drive_id=? AND seq<=? "
+                               "ORDER BY seq DESC LIMIT 1", d["id"], seq)
+            if snap and (best is None or snap["epoch"] > best[0]["epoch"]):
+                best = snap, d
+        if not best:
+            return None
+        snap, d = best
+        size, added = self.db.one(
+            "SELECT sum(size), sum(CASE WHEN first=?1 THEN added ELSE 0 END) FROM versions "
+            "WHERE drive_id=?2 AND ?1 BETWEEN first AND last AND path>=?3 AND path<?4",
+            snap["seq"], d["id"], low, high)
+        return {"time": snap["time"], "drive_name": d["name"], "bytes": size or 0,
+                "added": added, "stored": stored}
+
+    def runs(self, limit=200):
+        return self.db.all("SELECT r.*, d.name AS drive_name, (SELECT count(*) FROM run_problems p "
+                           "WHERE p.run_id=r.id) AS problems FROM runs r LEFT JOIN drives d "
+                           "ON d.id=r.drive_id ORDER BY r.id DESC LIMIT ?", limit)
+
+    def run_problems(self, run_id):
+        return self.db.all("SELECT item, message FROM run_problems WHERE run_id=?", run_id)
+
+    def last_good(self, drive_id):
+        """When this drive last had a backup with no problems, or None."""
+        return self.db.one("SELECT max(finished) FROM runs WHERE kind='backup' AND status='ok' "
+                           "AND drive_id=?", drive_id)[0]
+
+    def trouble(self, drive_id):
+        """What went wrong if the drive's latest backup wasn't good, or None."""
+        row = self.db.one("SELECT status, message FROM runs WHERE kind='backup' AND drive_id=? "
+                          "AND status NOT IN ('running', ?) ORDER BY id DESC LIMIT 1",
+                          drive_id, CANCELLED)
+        return row["message"] if row and row["status"] != OK else None
 
     def files_in(self, snapshot_id, path):
         """The files at or below path in a snapshot."""
@@ -575,7 +682,7 @@ class Engine:
             a, b = os.stat(_long(restored)), os.stat(_long(original))
             if (a.st_size, a.st_mtime_ns) != (b.st_size, b.st_mtime_ns):
                 return None
-            if b.st_file_attributes & 0x401000:     # online-only: don't download it
+            if b.st_file_attributes & ONLINE_ONLY:     # online-only: don't download it
                 return None
             return digest(restored) == digest(original)
         except OSError:

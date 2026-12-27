@@ -1,0 +1,206 @@
+"""Folders tab: decide what gets backed up, and see how big it is."""
+import os
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout,
+                               QHeaderView, QLabel, QPushButton, QTreeWidget, QVBoxLayout,
+                               QWidget)
+
+from ..paths import is_within, key, norm
+from ..rules import EXCLUDE, INCLUDE, UNDECIDED
+from .common import GREEN, GREY, YELLOW, Row, date_text, dot, size_text
+
+NAME, STATE, SIZE, LAST, BACKED, ADDED, STORED = range(7)
+HEADERS = ["Folder", "Decision", "Size now", "Last backup", "In last backup",
+           "Added last time", "Used on drives"]
+TIPS = {SIZE: "What a backup would cover today, without excluded folders or online-only files",
+        BACKED: "Size of this folder in its newest backup",
+        ADDED: "Space the newest backup of this folder took on the drive",
+        STORED: "Space taken by every backed-up version of this folder, on all drives"}
+
+
+class FoldersTab(QWidget):
+    changed = Signal()
+
+    def __init__(self, engine, sizes):
+        super().__init__()
+        self.engine, self.sizes = engine, sizes
+        self.items, self.opened, self.listing = {}, None, False
+        self.icons = {INCLUDE: dot(GREEN), EXCLUDE: dot(GREY), UNDECIDED: dot(YELLOW)}
+
+        self.banner = QLabel()
+        self.only = QCheckBox("Show only undecided")
+        self.only.toggled.connect(self.refresh)
+        top = QHBoxLayout()
+        top.addWidget(self.banner, 1)
+        top.addWidget(self.only)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(HEADERS)
+        for col, tip in TIPS.items():
+            self.tree.headerItem().setToolTip(col, tip)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.header().setSectionResizeMode(NAME, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setStretchLastSection(False)
+        for col, width in ((STATE, 190), (SIZE, 90), (LAST, 180), (BACKED, 105),
+                           (ADDED, 115), (STORED, 110)):
+            self.tree.setColumnWidth(col, width)
+        self.tree.itemExpanded.connect(self._expand)
+        self.tree.itemSelectionChanged.connect(self._selection)
+
+        self.include = QPushButton("Include")
+        self.exclude = QPushButton("Exclude")
+        self.clear = QPushButton("Clear decision")
+        self.add = QPushButton("Include a folder elsewhere…")
+        self.include.clicked.connect(lambda: self.decide(INCLUDE))
+        self.exclude.clicked.connect(lambda: self.decide(EXCLUDE))
+        self.clear.clicked.connect(lambda: self.decide(UNDECIDED))
+        self.add.clicked.connect(self._add)
+        bottom = QHBoxLayout()
+        for b in (self.include, self.exclude, self.clear):
+            bottom.addWidget(b)
+        bottom.addStretch(1)
+        bottom.addWidget(self.add)
+
+        box = QVBoxLayout(self)
+        box.addLayout(top)
+        box.addWidget(self.tree, 1)
+        box.addLayout(bottom)
+        sizes.measured.connect(self._measured)
+        self.refresh()
+
+    def refresh(self):
+        """Re-read everything, keeping open folders and the selection."""
+        first = self.opened is None
+        if first or not self.listing:   # what was open in the full tree
+            self.opened = [p for p, i in self.items.items() if i.isExpanded()]
+        self.listing = self.only.isChecked()
+        picked = {key(i.path) for i in self.tree.selectedItems()}
+        scroll = self.tree.verticalScrollBar().value()
+        self.rules = self.engine.rules()
+        self.watched = [r["path"] for r in self.engine.db.all("SELECT path FROM watched ORDER BY path")]
+        undecided = self.engine.undecided()
+        self.items = {}
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        if self.only.isChecked():
+            for path in undecided:
+                self._row(self.tree, path, path)
+        else:
+            for path in self.watched:
+                item = self._row(self.tree, path, path)
+                if first:
+                    self._fill(item)
+                    item.setExpanded(True)
+            for path in self.rules.roots():
+                if not any(is_within(path, w) for w in self.watched):
+                    self._row(self.tree, path, path)
+        for k in sorted(self.opened, key=len):
+            if k in self.items:
+                self._fill(self.items[k])
+                self.items[k].setExpanded(True)
+        for k in picked:
+            if k in self.items:
+                self.items[k].setSelected(True)
+        self.tree.blockSignals(False)
+        self.tree.verticalScrollBar().setValue(scroll)
+        n = len(undecided)
+        self.banner.setText(
+            f"<b>{n} folder{'s need' if n != 1 else ' needs'} a decision.</b> "
+            "Undecided folders are not backed up." if n else "Every folder has been decided.")
+        self._selection()
+
+    def _row(self, parent, path, label):
+        item = Row(parent)
+        item.setData(0, Row.PATH, path)
+        item.setText(NAME, label)
+        item.setToolTip(NAME, path)
+        item.setChildIndicatorPolicy(Row.ChildIndicatorPolicy.ShowIndicator)
+        self.items[key(path)] = item
+        self._describe(item)
+        return item
+
+    def _describe(self, item):
+        path, state = item.path, self.rules.state(item.path)
+        text = {INCLUDE: "Included", EXCLUDE: "Excluded", UNDECIDED: "Undecided"}[state]
+        inside = self.rules.has_rules_below(path) or any(
+            key(w) != key(path) and is_within(w, path) for w in self.watched)
+        icon = self.icons[state]
+        if state == UNDECIDED and (inside or any(key(w) == key(path) for w in self.watched)):
+            text, icon = "Decided inside", None
+        elif state == INCLUDE and self.rules.has_rules_below(path, EXCLUDE):
+            text = "Included, with exceptions"
+        elif state == EXCLUDE and self.rules.has_rules_below(path, INCLUDE):
+            text = "Excluded, with exceptions"
+        elif self.rules.own(path) is None and state != UNDECIDED:
+            text += " (from above)"
+        item.setText(STATE, text)
+        if icon:
+            item.setIcon(STATE, icon)
+        if icon and state != EXCLUDE:
+            self._show_size(item)
+        stats = self.engine.folder_stats(path)
+        if stats:
+            item.setText(LAST, date_text(stats["time"]))
+            item.setToolTip(LAST, "On " + stats["drive_name"])
+            item.number(BACKED, stats["bytes"])
+            item.number(ADDED, stats["added"])
+            item.number(STORED, stats["stored"])
+
+    def _show_size(self, item):
+        size = self.sizes.get(item.path)
+        item.number(SIZE, size, "measuring…" if size is None else size_text(size))
+
+    def _measured(self, path):
+        item = self.items.get(key(path))
+        if item:
+            self._show_size(item)
+
+    def _expand(self, item):
+        self._fill(item)
+
+    def _fill(self, item):
+        if item.childCount():
+            return
+        found = []
+        try:
+            with os.scandir(item.path) as entries:
+                for e in entries:
+                    try:
+                        if e.is_dir(follow_symlinks=False) and not e.is_junction():
+                            found.append(norm(e.path))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        # Undecided first, so they can't be missed.
+        for path in sorted(found, key=lambda p: (self.rules.state(p) != UNDECIDED
+                                                 or self.rules.has_rules_below(p), p.lower())):
+            self._row(item, path, os.path.basename(path))
+        if not found:
+            item.setChildIndicatorPolicy(Row.ChildIndicatorPolicy.DontShowIndicator)
+
+    def _selection(self):
+        some = bool(self.tree.selectedItems())
+        self.include.setEnabled(some)
+        self.exclude.setEnabled(some)
+        self.clear.setEnabled(any(self.rules.own(i.path) for i in self.tree.selectedItems()))
+
+    def decide(self, state):
+        paths = [i.path for i in self.tree.selectedItems()]
+        for path in paths:
+            self.engine.set_rule(path, state)
+        for path in paths:
+            self.sizes.forget(path)
+        self.refresh()
+        self.changed.emit()
+
+    def _add(self):
+        path = QFileDialog.getExistingDirectory(self, "Include a folder")
+        if path:
+            self.engine.set_rule(path, INCLUDE)
+            self.sizes.forget(path)
+            self.refresh()
+            self.changed.emit()

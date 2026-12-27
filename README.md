@@ -6,7 +6,7 @@ adds folder triage, drive tracking, scheduling, alerts and checked restores.
 ## Status
 
 1. Engine, drive tracking, catalog (done)
-2. Main window
+2. Main window (done): run `SnapKeeper.cmd`
 3. Tray icon, scheduling, alerts
 4. Full-drive handling, verification schedule, AI review export
 

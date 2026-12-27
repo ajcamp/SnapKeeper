@@ -39,6 +39,7 @@ CREATE TABLE versions (
     drive_id TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
     path TEXT NOT NULL COLLATE NOCASE, size INTEGER NOT NULL, mtime TEXT NOT NULL,
     first INTEGER NOT NULL, last INTEGER NOT NULL,
+    added INTEGER,              -- space this version took; NULL: unknown
     PRIMARY KEY (drive_id, path, first)) WITHOUT ROWID;
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, drive_id TEXT,

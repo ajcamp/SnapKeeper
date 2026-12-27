@@ -12,6 +12,9 @@ from .paths import escape_pattern_file, is_within, key, norm
 INCLUDE, EXCLUDE, UNDECIDED = "include", "exclude", "undecided"
 
 
+ONLINE_ONLY = 0x401000      # offline, or recalled from the cloud when read
+
+
 class Rules:
     def __init__(self, rules):
         """rules: {path: INCLUDE or EXCLUDE}"""
@@ -32,6 +35,47 @@ class Rules:
             if parent == path:
                 return UNDECIDED
             path = parent
+
+    def own(self, path):
+        """The rule set on exactly this path, or None."""
+        hit = self._rules.get(key(path))
+        return hit[1] if hit else None
+
+    def has_rules_below(self, path, state=None):
+        return any(key(p) != key(path) and is_within(p, path)
+                   for p, s in self._rules.values() if state in (None, s))
+
+    def measure(self, path, stopped=lambda: False):
+        """Bytes a backup of path would cover: skips excluded folders, links
+        and online-only cloud files. None if stopped() became true."""
+        total = 0
+        stack = [(norm(path), self.state(path))]
+        while stack:
+            folder, state = stack.pop()
+            if stopped():
+                return None
+            try:
+                entries = os.scandir("\\\\?\\" + folder)
+            except OSError:
+                continue
+            with entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink() or entry.is_junction():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            sub = ntpath.join(folder, entry.name)
+                            hit = self._rules.get(sub.lower())
+                            now = hit[1] if hit else state
+                            if now != EXCLUDE or self.has_rules_below(sub, INCLUDE):
+                                stack.append((sub, now))
+                        elif state != EXCLUDE:
+                            info = entry.stat(follow_symlinks=False)
+                            if not info.st_file_attributes & ONLINE_ONLY:
+                                total += info.st_size
+                    except OSError:
+                        continue
+        return total
 
     def _parent_state(self, path):
         parent = ntpath.dirname(path)

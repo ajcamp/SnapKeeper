@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import uuid
+from ctypes import wintypes
 from pathlib import Path
 
 FOLDER = "SnapKeeper"
@@ -13,6 +14,31 @@ MARKER = "drive.json"
 
 class DriveError(Exception):
     pass
+
+
+def on_physical_disk(letter):
+    """False for made-up volumes, like the one Google Drive adds. letter: 'D:'"""
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+                                    wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                    ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # No access rights requested: this only asks about the device.
+    handle = k32.CreateFileW("\\\\.\\" + letter, 0, 3, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        return False
+    try:
+        number, got = (wintypes.DWORD * 3)(), wintypes.DWORD()
+        IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x2D1080
+        FILE_DEVICE_DISK = 7        # Google Drive answers too, but as type 8
+        return bool(k32.DeviceIoControl(
+            handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, None, 0, number, ctypes.sizeof(number),
+            ctypes.byref(got), None)) and number[0] == FILE_DEVICE_DISK
+    finally:
+        k32.CloseHandle(handle)
 
 
 class Volumes:
@@ -35,7 +61,7 @@ class Volumes:
                     continue
                 if k32.GetDriveTypeW(letter + "\\") not in (self.REMOVABLE, self.FIXED):
                     continue
-                if os.path.isdir(letter + "\\"):
+                if os.path.isdir(letter + "\\") and on_physical_disk(letter):
                     found.append(Path(letter + "\\"))
             return found
         finally:

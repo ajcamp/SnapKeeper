@@ -1,0 +1,204 @@
+import os
+import time
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from snapkeeper import firstrun
+from snapkeeper.paths import key
+from snapkeeper.ui.drives import NewDrive
+from snapkeeper.ui.window import MainWindow
+
+
+@pytest.fixture
+def window(bench, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    bench.engine.watch(bench.src)
+    monkeypatch.setattr(MainWindow, "offer_to_open", lambda self, place: None)
+    w = MainWindow(bench.engine, home=bench.tmp / "home")
+    w.app = app
+    w.show()
+    yield w
+    wait(w, lambda: not w.jobs.busy)
+    w.close()
+
+
+def wait(w, ready, seconds=40):
+    end = time.monotonic() + seconds
+    while not ready():
+        assert time.monotonic() < end, "timed out: " + w.status.text()
+        w.app.processEvents()
+        time.sleep(0.01)
+    w.app.processEvents()
+
+
+def pick(tab, *paths):
+    tab.tree.clearSelection()
+    for p in paths:
+        tab.items[key(p)].setSelected(True)
+
+
+def run(w, button):
+    assert button.isEnabled(), w.status.text()
+    button.click()
+    assert w.jobs.busy
+    wait(w, lambda: not w.jobs.busy)
+
+
+def test_triage_to_backup_to_restore(bench, window):
+    w, src = window, bench.src
+    assert "2 folders need" in w.folders.banner.text()
+    assert not w.go.isEnabled()
+    pick(w.folders, src / "docs", src / "photos")
+    w.folders.include.click()
+    assert "decided" in w.folders.banner.text()
+    photos = lambda: w.folders.items[key(src / "photos")]
+    wait(w, lambda: photos().text(2) == "4.9 KB")
+
+    root = bench.tmp / "usb"
+    root.mkdir()
+    bench.volumes.plugged.append(root)
+    dialog = NewDrive(bench.engine.new_volumes())
+    dialog.name.setText("Blue")
+    w.drives.set_up(*dialog.choice())
+    wait(w, lambda: not w.jobs.busy)
+    assert w.drives.list.count() == 1
+
+    run(w, w.go)
+    assert "Last good backup: Today" in w.status.text()
+    assert photos().text(4) == "4.9 KB" and photos().text(5) and photos().text(6)
+    assert w.history.list.topLevelItem(0).text(3) == "OK"
+
+    # A new folder shows up as undecided.
+    bench.write("surprise/x.txt", "x")
+    w.refresh()
+    assert "1 folder needs" in w.folders.banner.text()
+    w.folders.only.setChecked(True)
+    assert w.folders.tree.topLevelItemCount() == 1
+    w.folders.only.setChecked(False)
+    assert key(src / "docs") in w.folders.items     # the tree is still open
+
+    # Search, choose the older version, restore into a new folder.
+    bench.write("docs/a.txt", "newer text")
+    run(w, w.go)
+    w.tabs.setCurrentWidget(w.restore)
+    w.restore.search.setText("a.txt")
+    w.restore.refresh()
+    w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
+    assert w.restore.dates.topLevelItemCount() == 2
+    w.restore.dates.setCurrentItem(w.restore.dates.topLevelItem(1))
+    run(w, w.restore.go)
+    restored = list((bench.tmp / "home").rglob("a.txt"))
+    assert [p.read_text() for p in restored] == ["one"]
+
+    # The drive is unplugged: it is asked for by name.
+    bench.volumes.plugged.clear()
+    w.look_for_drives()
+    assert "plug in Blue" in w.status.text() and not w.go.isEnabled()
+    w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
+    assert "plug in Blue" in w.restore.note.text() and not w.restore.go.isEnabled()
+
+
+def test_restore_in_place_asks_first(bench, window, monkeypatch):
+    w = window
+    bench.include("docs")
+    drive, _ = bench.new_drive()
+    bench.backup(drive)
+    a = bench.write("docs/a.txt", "newer")
+    w.refresh()
+    w.restore.search.setText("a.txt")
+    w.restore.refresh()
+    w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
+    w.restore.to_original.setChecked(True)
+    answers = [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: answers.pop(0))
+    w.restore.go.click()
+    assert not w.jobs.busy and a.read_text() == "newer"
+    run(w, w.restore.go)
+    assert a.read_text() == "one" and not answers
+
+
+def test_choosing_folders_for_a_small_drive(bench, window):
+    w = window
+    bench.include("docs", "photos")
+    drive, _ = bench.new_drive()
+    w.refresh()
+    tab = w.drives
+    bench.volumes.free = bench.engine.reserve(bench.volumes.total) + 100
+    bench.engine._note_usage(drive, None)
+    tab.refresh()
+    wait(w, lambda: "won't fit" in tab.fit.text())
+    tab.everything.click()
+    tab.folders.item(1).setCheckState(Qt.CheckState.Unchecked)
+    assert bench.engine.drive_folders(drive) == [str(bench.src / "docs")]
+    assert "photos" in tab.uncovered.text()
+    wait(w, lambda: "won't fit" not in tab.fit.text() and "chosen;" in tab.fit.text())
+
+
+def test_problems_are_shown(bench, window):
+    w = window
+    bench.include("docs", "gone")
+    bench.new_drive()
+    w.refresh()
+    run(w, w.go)
+    assert w.tabs.currentWidget() is w.history
+    assert "problem" in w.status.text()
+    w.refresh()     # and it stays visible until there's a good backup
+    assert "had problems" in w.status.text()
+    assert w.history.problems.topLevelItem(0).text(0) == str(bench.src / "gone")
+
+
+def test_cancel(bench, window):
+    w = window
+    for i in range(6):
+        (bench.src / f"docs/big{i}.bin").write_bytes(os.urandom(60_000_000))
+    bench.include("docs")
+    bench.new_drive()
+    w.refresh()
+    w.go.click()
+    w.stop.click()
+    wait(w, lambda: not w.jobs.busy)
+    assert "Cancelled" in w.status.text() and not bench.engine.snapshots()
+
+
+def test_measure_and_browse(bench):
+    e = bench.engine
+    bench.write("docs/skip/big.bin", "x" * 900)
+    bench.write("docs/skip/keep/k.txt", "kkkk")
+    bench.include("docs", "docs/skip/keep")
+    e.set_rule(bench.src / "docs/skip", "exclude")
+    assert e.rules().measure(bench.src / "docs") == 3 + 3 + 4
+    drive, _ = bench.new_drive()
+    bench.backup(drive)
+    bench.write("docs/sub/b.txt", "changed!")
+    second = bench.backup(drive)
+    docs = str(bench.src / "docs")
+    assert e.children(docs) == [(docs + "\\skip", True), (docs + "\\sub", True),
+                                (docs + "\\a.txt", False)]
+    assert e.children() == [("C:\\", True)]
+    sub, skip = e.folder_stats(docs + "\\sub"), e.folder_stats(docs + "\\skip")
+    assert sub["bytes"] == 8 and 0 < sub["added"] < sub["stored"]
+    assert skip["added"] == 0 < skip["stored"]
+    assert e.folder_stats(docs)["stored"] == sum(
+        r["added"] for s in e.snapshots() for r in e.folder_sizes(s["id"]))
+    assert len(e.dates(docs)) == 2 and len(e.dates(docs + "\\a.txt")) == 1
+    assert e.dates(docs)[0]["snapshot_id"] == second
+
+
+def test_first_run_rules(bench, tmp_path):
+    disk = tmp_path / "disk"
+    home = disk / "Users" / "me"
+    for d in ("@PHOTOS", "Windows", "Mystery"):
+        (disk / d).mkdir(parents=True)
+    (home / "AppData").mkdir(parents=True)
+    (home / "Projects").mkdir()
+    e = bench.engine
+    firstrun.apply(e, disk, home)
+    assert e.rules().top_roots() == [str(disk / "@PHOTOS")]
+    assert e.undecided() == [str(disk / "Mystery"), str(home / "Projects")]
+    e.set_rule(disk / "Mystery", "exclude")
+    firstrun.apply(e, disk, home)       # only ever applies once
+    assert e.undecided() == [str(home / "Projects")]
