@@ -192,7 +192,8 @@ class MainWindow(QMainWindow):
             text = "Set up a backup drive on the Drives tab to get started."
         elif not self._targets():
             names = " or ".join(d["name"] for d in active if pick in (None, d["id"]))
-            text = f"<b>Please plug in {names}.</b>"
+            text = (f"<b>Please plug in {names}.</b> If it has been erased or lost, remove it "
+                    "on the Drives tab.")
         elif not ready:
             text = "No folders are chosen for this drive yet."
         else:

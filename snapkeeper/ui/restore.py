@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFileIconProvider
                                QRadioButton, QSplitter, QTreeWidget, QVBoxLayout, QWidget)
 
 from ..firstrun import RESTORED
+from ..paths import is_within
 from .common import RED, Row, date_text, size_text
 
 LIMIT = 500
@@ -34,10 +35,11 @@ class RestoreTab(QWidget):
         self.search.textChanged.connect(lambda: self.timer.start())
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["1. What to restore"])
+        self.tree.setHeaderLabels(["1. What to restore (Ctrl+click or Shift+click for several)"])
         self.tree.setUniformRowHeights(True)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.itemExpanded.connect(self._fill)
-        self.tree.currentItemChanged.connect(self._picked)
+        self.tree.itemSelectionChanged.connect(self._picked)
         self.dates = QTreeWidget()
         self.dates.setHeaderLabels(["2. From when", "Drive", "Size"])
         self.dates.setRootIsDecorated(False)
@@ -84,6 +86,11 @@ class RestoreTab(QWidget):
             self.connected = connected
             self._picked()
 
+    def chosen(self):
+        """The selected paths, leaving out any inside another selected one."""
+        paths = [i.path for i in self.tree.selectedItems() if i.path]
+        return [p for p in paths if not any(p != q and is_within(p, q) for q in paths)]
+
     def _rows(self, parent=None):
         parent = parent or self.tree.invisibleRootItem()
         for i in range(parent.childCount()):
@@ -93,7 +100,7 @@ class RestoreTab(QWidget):
     def refresh(self):
         """Read the catalog again, keeping open folders and the selection."""
         opened = {r.path for r in self._rows() if r.isExpanded()}
-        current = self.tree.currentItem().path if self.tree.currentItem() else None
+        selected = {i.path for i in self.tree.selectedItems()}
         chosen = self.dates.currentItem()
         chosen = chosen.data(0, Row.PATH)["snapshot_id"] if chosen else None
         scroll = self.tree.verticalScrollBar().value()
@@ -103,8 +110,8 @@ class RestoreTab(QWidget):
             if row.path in opened:
                 self._fill(row)
                 row.setExpanded(True)
-            if current and row.path == current:
-                self.tree.setCurrentItem(row)
+            if row.path and row.path in selected:
+                row.setSelected(True)
         self.tree.blockSignals(False)
         self.tree.verticalScrollBar().setValue(scroll)
         self._picked(keep=chosen)
@@ -150,10 +157,10 @@ class RestoreTab(QWidget):
         old = self.dates.currentItem()
         old = keep or (old.data(0, Row.PATH)["snapshot_id"] if old else None)
         self.dates.clear()
-        item = self.tree.currentItem()
+        paths = self.chosen()
         # A whole drive letter can't be restored in one go.
-        if item and item.path and ntpath.dirname(item.path) != item.path:
-            for i, r in enumerate(self.engine.dates(item.path)):
+        if paths and not any(ntpath.dirname(p) == p for p in paths):
+            for i, r in enumerate(self.engine.dates_for(paths)):
                 here = r["drive_id"] in self.connected
                 row = Row(self.dates, [date_text(r["time"]),
                                        r["drive_name"] + ("" if here else " (not connected)")])
@@ -167,11 +174,15 @@ class RestoreTab(QWidget):
         for w in (self.where, self.browse):
             w.setEnabled(self.to_folder.isChecked())
         row = self.dates.currentItem()
-        text, ready = "Choose a file or folder, then a date.", False
+        text, ready = "Choose files or folders, then a date.", False
+        paths = self.chosen()
+        if len(paths) > 1 and not row:
+            text = "No single backup holds all of these. Restore them separately."
         if row:
             pick = row.data(0, Row.PATH)
             if pick["drive_id"] in self.connected:
-                name = ntpath.basename(self.tree.currentItem().path)
+                name = (ntpath.basename(paths[0]) if len(paths) == 1
+                        else f"{len(paths)} items")
                 ready = True
                 text = (f"<b>{name}</b> can be restored once the current job finishes."
                         if self.jobs.busy else f"Ready to restore <b>{name}</b> from {pick['drive_name']}.")
@@ -185,19 +196,26 @@ class RestoreTab(QWidget):
         if path:
             self.where.setText(os.path.normpath(path))
 
-    def confirm(self, path):
+    def confirm(self, paths):
         """Ask before replacing anything in its original place."""
+        if len(paths) > 1:
+            text = "\n".join(paths[:8]) + (f"\nand {len(paths) - 8} more" if len(paths) > 8 else "")
+            return self._ask(f"These already exist:\n\n{text}\n\nThey will be replaced by the older "
+                             "versions. Files that aren't in the backup are kept.")
+        path = paths[0]
         what = ("Files in it that have changed since will be replaced by the older versions. "
                 "Files that aren't in the backup are kept." if os.path.isdir(path)
                 else "It will be replaced by the older version.")
+        return self._ask(f"{path} already exists.\n\n{what}")
+
+    def _ask(self, text):
         return QMessageBox.warning(
-            self, "Replace what is there now?", f"{path} already exists.\n\n{what}\n\n"
-            "This can't be undone.",
+            self, "Replace what is there now?", f"{text}\n\nThis can't be undone.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Yes
 
     def restore(self):
-        path = self.tree.currentItem().path
+        paths = self.chosen()
         snapshot = self.dates.currentItem().data(0, Row.PATH)["snapshot_id"]
         target, overwrite = None, False
         if self.to_folder.isChecked():
@@ -206,15 +224,18 @@ class RestoreTab(QWidget):
                 QMessageBox.warning(self, "Restore", "Choose a full folder path to restore into.")
                 return
             target = ntpath.join(base, f"{datetime.now():%Y-%m-%d %H.%M.%S}")
-        elif os.path.lexists(path):
-            if not self.confirm(path):
-                return
-            overwrite = True
+        else:
+            there = [p for p in paths if os.path.lexists(p)]
+            if there:
+                if not self.confirm(there):
+                    return
+                overwrite = True
 
         def work(progress, cancel):
-            return self.engine.restore(snapshot, [path], target, overwrite, progress, cancel)
+            return self.engine.restore(snapshot, paths, target, overwrite, progress, cancel)
 
         def then(out):
-            out.place = target or ntpath.dirname(path)
+            out.place = target or ntpath.dirname(paths[0])
             self.finished.emit(out)
-        self.jobs.run(f"Restoring {ntpath.basename(path)}", work, then)
+        what = ntpath.basename(paths[0]) if len(paths) == 1 else f"{len(paths)} items"
+        self.jobs.run(f"Restoring {what}", work, then)

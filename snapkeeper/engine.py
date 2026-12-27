@@ -492,6 +492,27 @@ class Engine:
             "WHERE EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=s.drive_id AND v.path>=? "
             "AND v.path<? AND s.seq BETWEEN v.first AND v.last) ORDER BY s.epoch DESC", low, high)
 
+    def dates_for(self, paths):
+        """Like dates(), for several items: the snapshots that hold them all."""
+        if len(paths) == 1:
+            return self.dates(paths[0])
+        both, args = [], []
+        for path in paths:
+            both.append("EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=s.drive_id AND s.seq "
+                        "BETWEEN v.first AND v.last AND v.path=?) OR EXISTS (SELECT 1 FROM "
+                        "versions v WHERE v.drive_id=s.drive_id AND s.seq BETWEEN v.first AND "
+                        "v.last AND v.path>=? AND v.path<?)")
+            args += [norm(path), *_under(path)]
+        found = None
+        for i, test in enumerate(both):     # one at a time: no limit on how many
+            ids = {r["id"] for r in self.db.all(
+                f"SELECT s.id FROM snapshots s WHERE {test}", *args[i * 3:i * 3 + 3])}
+            found = ids if found is None else found & ids
+        return [r for r in self.db.all(
+            "SELECT s.id AS snapshot_id, s.time, s.epoch, NULL AS size, d.id AS drive_id, "
+            "d.name AS drive_name FROM snapshots s JOIN drives d ON d.id=s.drive_id "
+            "ORDER BY s.epoch DESC") if r["snapshot_id"] in (found or ())]
+
     def folder_stats(self, path):
         """What the backups hold for a folder: dict with time, drive_name,
         bytes and added from its newest snapshot, and stored, the space all its
@@ -552,8 +573,12 @@ class Engine:
         with self._exclusive(), self._run("restore", snap["drive_id"]) as out:
             out.snapshot_id = snapshot_id
             row = self.drive(snap["drive_id"])
-            jobs, names, need = [], set(), 0
-            for path in map(norm, paths):
+            paths = list(dict.fromkeys(map(norm, paths)))
+            paths = [p for p in paths       # drop anything inside another choice
+                     if not any(key(p) != key(q) and is_within(p, q) for q in paths)]
+            called = [ntpath.basename(p).lower() for p in paths]
+            jobs, need = [], 0
+            for path in paths:
                 if ntpath.dirname(path) == path:
                     raise EngineError(f"Choose folders inside {path}, not the whole drive.")
                 expected = self.files_in(snapshot_id, path)
@@ -562,11 +587,10 @@ class Engine:
                 path = expected[0].path[:len(path)]     # as spelled in the backup
                 parent, name = ntpath.split(path)
                 into = norm(target) if target else parent
+                if target and called.count(name.lower()) > 1:
+                    # Same name from different folders: keep them apart.
+                    into = ntpath.join(into, parent.replace(":", "", 1))
                 dest = ntpath.join(into, name)
-                if key(dest) in names:
-                    raise EngineError(f"Two of the chosen items are called {name}. "
-                                      "Restore them separately.")
-                names.add(key(dest))
                 if not overwrite and os.path.lexists(_long(dest)):
                     raise EngineError(f"{dest} already exists.")
                 jobs.append((path, parent, name, into, expected))
@@ -585,11 +609,17 @@ class Engine:
             def stop_check():
                 return CANCELLED if cancel is not None and cancel.is_set() else None
 
-            count = 0
+            count = done = 0
+
+            def overall(msg):       # restic reports on one item at a time
+                moved = done + (msg.get("bytes_restored") or 0)
+                progress({"total_bytes": need, "bytes_restored": moved,
+                          "percent_done": moved / need if need else 1})
             for path, parent, name, into, expected in jobs:
-                out.problems += self._restore_one(restic, snapshot_id, parent, name, into,
-                                                  expected, overwrite, progress, stop_check)
+                out.problems += self._restore_one(restic, snapshot_id, parent, name, into, expected,
+                                                  overwrite, progress and overall, stop_check)
                 count += len(expected)
+                done += sum(f.size for f in expected)
             out.message = f"{count} file(s) checked"
             if out.problems:
                 out.status = PARTIAL

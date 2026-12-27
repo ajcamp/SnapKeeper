@@ -229,7 +229,7 @@ def test_window_stays_usable_during_a_backup(bench, window):
     assert w.jobs.busy, "finished too soon to test anything"
     wait(w, lambda: not w.jobs.busy)
     assert all(n.startswith("docs/") for n in bench.names(bench.engine.snapshots()[0]["id"]))
-    assert w.restore.tree.currentItem().path.endswith("b.txt") and w.restore.go.isEnabled()
+    assert w.restore.chosen()[0].endswith("b.txt") and w.restore.go.isEnabled()
     run(w, w.go)
     assert "photos/p.jpg" in bench.names(bench.engine.snapshots()[0]["id"])
 
@@ -279,3 +279,38 @@ def test_remove_a_drive(bench, window, monkeypatch):
     bench.volumes.plugged.clear()
     e.forget_drive(drive)
     assert bench.new_drive("Other")[0] and not e.db.one("SELECT 1 FROM drives WHERE name='Blue'")
+
+
+def test_restore_several_at_once(bench, window):
+    w, src = window, bench.src
+    bench.write("photos/a.txt", "other a")
+    bench.include("docs", "photos")
+    bench.new_drive()
+    w.refresh()
+    run(w, w.go)
+    late = bench.write("docs/late.txt", "late")
+    run(w, w.go)
+    tab = w.restore
+
+    def select(text, *names):
+        tab.search.setText(text)
+        tab.refresh()
+        tab.tree.clearSelection()
+        for row in tab._rows():
+            if row.path and row.path.endswith(names):
+                row.setSelected(True)
+    select("t", "docs\\a.txt", "photos\\a.txt", "docs\\sub\\b.txt")
+    assert len(tab.chosen()) == 3 and tab.dates.topLevelItemCount() == 2
+    assert "3 items" in tab.note.text()
+    w.refresh()                         # nothing gets deselected behind their back
+    assert len(tab.chosen()) == 3
+    run(w, tab.go)
+    got = sorted(p.read_text() for p in (bench.tmp / "home").rglob("*.txt"))
+    assert got == ["bee", "one", "other a"] and w.history.list.topLevelItem(0).text(3) == "OK"
+    select("t", "docs\\a.txt", "docs\\late.txt")
+    assert tab.dates.topLevelItemCount() == 1       # only the second backup has both
+    late.unlink()
+    (src / "docs/a.txt").unlink()
+    tab.to_original.setChecked(True)
+    run(w, tab.go)
+    assert late.read_text() == "late" and (src / "docs/a.txt").read_text() == "one"
