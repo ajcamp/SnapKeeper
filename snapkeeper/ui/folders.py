@@ -1,5 +1,6 @@
 """Folders tab: decide what gets backed up, and see how big it is."""
 import os
+from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout,
@@ -47,6 +48,14 @@ class FoldersTab(QWidget):
         for col, width in ((STATE, 190), (SIZE, 90), (LAST, 180), (BACKED, 105),
                            (ADDED, 115), (STORED, 110)):
             self.tree.setColumnWidth(col, width)
+        # Sorted only when asked, so rows don't move while sizes are filled in.
+        self.order = None           # (column, direction), or None for the usual order
+        header = self.tree.header()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        header.setToolTip("Click to sort, again to reverse, and once more for the usual order")
+        header.sectionClicked.connect(self._sort_by)
         self.tree.itemExpanded.connect(self._expand)
         self.tree.itemSelectionChanged.connect(self._selection)
 
@@ -101,6 +110,7 @@ class FoldersTab(QWidget):
             if k in self.items:
                 self._fill(self.items[k])
                 self.items[k].setExpanded(True)
+        self._sort()
         for k in picked:
             if k in self.items:
                 self.items[k].setSelected(True)
@@ -137,6 +147,8 @@ class FoldersTab(QWidget):
         elif self.rules.own(path) is None and state != UNDECIDED:
             text += " (from above)"
         item.setText(STATE, text)
+        rank = 1 if text == "Decided inside" else {UNDECIDED: 0, INCLUDE: 2, EXCLUDE: 3}[state]
+        item.setData(STATE, Row.SORT, f"{rank}{text}|{path.lower()}")
         if icon:
             item.setIcon(STATE, icon)
         if icon and state != EXCLUDE:
@@ -144,6 +156,7 @@ class FoldersTab(QWidget):
         stats = self.engine.folder_stats(path)
         if stats:
             item.setText(LAST, date_text(stats["time"]))
+            item.setData(LAST, Row.SORT, datetime.fromisoformat(stats["time"]).timestamp())
             item.setToolTip(LAST, "On " + stats["drive_name"])
             item.number(BACKED, stats["bytes"])
             item.number(ADDED, stats["added"])
@@ -157,6 +170,25 @@ class FoldersTab(QWidget):
         item = self.items.get(key(path))
         if item:
             self._show_size(item)
+
+    def _sort_by(self, col):
+        """First click sorts, the second reverses, the third is back to usual."""
+        up, down = Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder
+        # Biggest and newest first; names and decisions from the top.
+        turns = [up, down] if col in (NAME, STATE) else [down, up]
+        if not self.order or self.order[0] != col:
+            self.order = col, turns[0]
+        elif self.order[1] == turns[0]:
+            self.order = col, turns[1]
+        else:
+            self.order = None
+        self.refresh()
+
+    def _sort(self):
+        if self.order:
+            self.tree.sortItems(*self.order)
+        else:
+            self.tree.header().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
 
     def _expand(self, item):
         self._fill(item)
@@ -179,6 +211,8 @@ class FoldersTab(QWidget):
         for path in sorted(found, key=lambda p: (self.rules.state(p) != UNDECIDED
                                                  or self.rules.has_rules_below(p), p.lower())):
             self._row(item, path, os.path.basename(path))
+        if self.order:
+            item.sortChildren(*self.order)
         if not found:
             item.setChildIndicatorPolicy(Row.ChildIndicatorPolicy.DontShowIndicator)
 

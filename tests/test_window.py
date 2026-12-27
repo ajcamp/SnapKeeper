@@ -320,3 +320,49 @@ def test_restore_several_at_once(bench, window):
     tab.to_original.setChecked(True)
     run(w, tab.go)
     assert late.read_text() == "late" and (src / "docs/a.txt").read_text() == "one"
+
+
+def test_sorting_the_folders(bench, window):
+    from snapkeeper.ui.folders import LAST, NAME, SIZE, STATE
+    w, tab, src = window, window.folders, bench.src
+    bench.write("alpha/x.txt", "x" * 9000)
+    bench.write("zebra/x.txt", "x" * 100)
+    for name, state in (("photos", "include"), ("alpha", "exclude"), ("zebra", "include")):
+        bench.engine.set_rule(src / name, state)
+    w.refresh()
+    wait(w, lambda: all(tab.items[key(src / n)].text(SIZE) not in ("", "measuring…")
+                        for n in ("photos", "zebra", "docs")), 10)
+
+    def names():
+        top = tab.items[key(src)]
+        return [top.child(i).text(NAME) for i in range(top.childCount())]
+
+    def click(col):
+        tab.tree.header().sectionClicked.emit(col)
+        return names()
+    usual = names()
+    assert usual == ["docs", "alpha", "photos", "zebra"]
+    pick(tab, src / "zebra")
+    assert click(STATE) == ["docs", "photos", "zebra", "alpha"]
+    assert [i.text(NAME) for i in tab.tree.selectedItems()] == ["zebra"]
+    assert tab.items[key(src)].isExpanded()
+    assert click(STATE) == ["alpha", "zebra", "photos", "docs"]
+    assert click(STATE) == usual
+    assert click(SIZE)[0] == "photos"
+    assert click(NAME) == ["alpha", "docs", "photos", "zebra"]
+    assert click(NAME) == ["zebra", "photos", "docs", "alpha"]
+    # Deciding keeps the order, and moves the row to its new group.
+    click(STATE)
+    pick(tab, src / "docs")
+    tab.exclude.click()
+    assert names() == ["photos", "zebra", "alpha", "docs"]
+    # Folders opened later are sorted too, and never-backed-up ones come last.
+    bench.write("photos/b/1.txt", "1")
+    bench.write("photos/a/1.txt", "1")
+    drive, _ = bench.new_drive()
+    bench.backup(drive)
+    assert click(LAST)[:2] in (["photos", "zebra"], ["zebra", "photos"])
+    click(NAME), click(NAME)
+    photos = tab.items[key(src / "photos")]
+    photos.setExpanded(True)
+    assert [photos.child(i).text(NAME) for i in range(2)] == ["b", "a"]
