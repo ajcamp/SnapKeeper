@@ -7,6 +7,7 @@ import os
 import random
 import shutil
 import socket
+import tarfile
 import tempfile
 import threading
 from collections import namedtuple
@@ -34,6 +35,10 @@ UNPLUGGED = "drive_missing"
 CANCELLED = "cancelled"
 INTERRUPTED = "interrupted"     # the app or PC died part way through
 
+# Replacing a file that belongs to another account: Windows lets us write its
+# contents, but not change its owner or permissions.
+OWNERSHIP = "restoring security descriptor"
+
 CatalogFile = namedtuple("CatalogFile", "path size mtime")
 
 
@@ -48,6 +53,7 @@ class Outcome:
     message: str = ""
     problems: list = field(default_factory=list)    # [(item, message)]
     snapshot_id: str = None
+    kept: int = 0           # restored, but with the permissions already there
 
 
 def _now():
@@ -616,11 +622,17 @@ class Engine:
                 progress({"total_bytes": need, "bytes_restored": moved,
                           "percent_done": moved / need if need else 1})
             for path, parent, name, into, expected in jobs:
-                out.problems += self._restore_one(restic, snapshot_id, parent, name, into, expected,
-                                                  overwrite, progress and overall, stop_check)
+                problems, kept = self._restore_one(
+                    restic, snapshot_id, parent, name, into, expected, overwrite,
+                    progress and overall, stop_check)
+                out.problems += problems
+                out.kept += kept
                 count += len(expected)
                 done += sum(f.size for f in expected)
             out.message = f"{count} file(s) checked"
+            if out.kept:
+                out.message += (f". {out.kept} of them belong to another Windows account, so "
+                                "they kept their current permissions; the contents are correct")
             if out.problems:
                 out.status = PARTIAL
                 out.message += f", {len(out.problems)} problem(s)"
@@ -628,12 +640,12 @@ class Engine:
 
     def _restore_one(self, restic, snapshot_id, parent, name, into, expected,
                      overwrite, progress=None, stop_check=None):
-        """Restore one item; returns problems. Restoring from the parent folder
+        """Restore one item; returns (problems, how many kept their permissions). Restoring from the parent folder
         avoids rebuilding C\\Users\\..., which fails on Windows permissions."""
         def message(msg):
             if msg.get("message_type") == "status" and progress:
                 progress(msg)
-        problems = []
+        problems, kept = [], 0
         try:
             problems += restic.run(
                 "restore", f"{snapshot_id}:{to_restic(parent)}", "--target", into,
@@ -641,7 +653,11 @@ class Engine:
                 "--overwrite", "always" if overwrite else "never",
                 on_message=message, stop_check=stop_check).errors
         except ResticError as exc:
-            problems.append((ntpath.join(parent, name), str(exc)))
+            real = [e for e in exc.errors if OWNERSHIP not in e[1]]
+            kept = len(exc.errors) - len(real)
+            problems += real or ([] if kept else [(ntpath.join(parent, name), str(exc))])
+            # After any error restic skips checking the contents, so do it here.
+            problems += self._compare(restic, snapshot_id, parent, name, into, expected, stop_check)
         # restic can report success having restored nothing, so look.
         for f in expected:
             dest = ntpath.join(into, ntpath.relpath(f.path, parent))
@@ -652,6 +668,48 @@ class Engine:
                 continue
             if size != f.size:
                 problems.append((f.path, f"Restored as {size} bytes instead of {f.size}"))
+        return problems, kept
+
+    @staticmethod
+    def _compare(restic, snapshot_id, parent, name, into, expected, stop_check=None):
+        """Compare restored files with the backup, byte for byte."""
+        path, problems, seen = ntpath.join(parent, name), [], set()
+
+        def same(stream, original):
+            seen.add(key(original))
+            dest = ntpath.join(into, ntpath.relpath(original, parent))
+            try:
+                with open(_long(dest), "rb") as f:
+                    while True:
+                        if stop_check and stop_check():
+                            raise Stopped(stop_check())
+                        a, b = stream.read(1 << 20), f.read(1 << 20)
+                        while a and len(a) < len(b):    # pipes return short reads
+                            more = stream.read(len(b) - len(a))
+                            if not more:
+                                break
+                            a += more
+                        if a != b:
+                            problems.append((original, "The restored copy differs from the backup"))
+                            return
+                        if not a:
+                            return
+            except OSError as exc:
+                problems.append((original, f"Couldn't be checked: {exc}"))
+        try:
+            with restic.dump(snapshot_id, to_restic(path)) as stream:
+                if len(expected) == 1 and key(expected[0].path) == key(path):
+                    same(stream, path)
+                else:
+                    with tarfile.open(fileobj=stream, mode="r|") as tar:
+                        for entry in tar:
+                            if entry.isreg():
+                                same(tar.extractfile(entry), from_restic(entry.name))
+        except (ResticError, tarfile.TarError) as exc:
+            problems.append((path, f"The contents couldn't be checked: {exc}"))
+            return problems
+        problems += [(f.path, "The contents couldn't be checked") for f in expected
+                     if key(f.path) not in seen]
         return problems
 
     # ---- verification ------------------------------------------------------
@@ -708,7 +766,8 @@ class Engine:
                 for i, f in enumerate(chosen):
                     parent, name = ntpath.split(f.path)
                     into = norm(Path(tmp).absolute() / str(i))
-                    problems = self._restore_one(restic, snap["id"], parent, name, into, [f], False)
+                    problems, _ = self._restore_one(restic, snap["id"], parent, name, into, [f],
+                                                    False)
                     out.problems += problems
                     if not problems:
                         same = self._same_as_original(ntpath.join(into, name), f.path)

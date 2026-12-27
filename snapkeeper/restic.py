@@ -1,4 +1,5 @@
 """Runs restic.exe and turns its output into Python data and exceptions."""
+import contextlib
 import json
 import os
 import subprocess
@@ -12,9 +13,10 @@ INCOMPLETE, NO_REPOSITORY, LOCKED = 3, 10, 11
 
 
 class ResticError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, errors=()):
         super().__init__(message or f"restic failed with exit code {code}")
         self.code = code
+        self.errors = list(errors)      # [(item, message)], if it named any
 
 
 class Stopped(Exception):
@@ -61,7 +63,7 @@ class Output:
     def result(self, code, ok):
         if code not in ok:
             text = self.fatal + [f"{i}: {m}" if i else m for i, m in self.errors[:5]]
-            raise ResticError(code, "\n".join(text))
+            raise ResticError(code, "\n".join(text), self.errors)
         return Result(code, self.errors)
 
 
@@ -148,6 +150,27 @@ class Restic:
 
     def snapshots(self):
         return (self.collect("snapshots") or [[]])[-1] or []
+
+    @contextlib.contextmanager
+    def dump(self, snapshot_id, path):
+        """Yields a stream of a file's contents, or of a tar for a folder."""
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RESTIC_")}
+        proc = subprocess.Popen(
+            [self.exe, "--insecure-no-password", "--no-cache", "--no-lock", "-q", "-r", self.repo,
+             "dump", "--archive", "tar", snapshot_id, path],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            yield proc.stdout
+            while proc.stdout.read(1 << 20):    # or restic could block
+                pass
+            if proc.wait():
+                raise ResticError(proc.returncode, "Couldn't read the backup to compare it")
+        finally:
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
     def unlock_stale(self):
         """Clear locks left by a killed restic. Leaves live locks alone."""

@@ -17,7 +17,7 @@ from snapkeeper.ui.window import MainWindow
 def window(bench, monkeypatch):
     app = QApplication.instance() or QApplication([])
     bench.engine.watch(bench.src)
-    monkeypatch.setattr(MainWindow, "offer_to_open", lambda self, place: None)
+    monkeypatch.setattr(MainWindow, "offer_to_open", lambda self, place, message: None)
     w = MainWindow(bench.engine, home=bench.tmp / "home")
     w.app = app
     w.show()

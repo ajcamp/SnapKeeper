@@ -248,14 +248,14 @@ class MainWindow(QMainWindow):
     def _restored(self, out):
         if out.status == OK:
             self.status.setText(f"Restored. {out.message}.")
-            self.offer_to_open(out.place)
+            self.offer_to_open(out.place, out.message)
         elif out.status != CANCELLED:
             self.tabs.setCurrentWidget(self.history)
             self.status.setText(f"<b style='color:{RED}'>Restore: {out.message}</b>")
 
-    def offer_to_open(self, place):
+    def offer_to_open(self, place, message):
         box = QMessageBox(QMessageBox.Icon.Information, "Restored",
-                          f"Restored and checked.\n\n{place}", parent=self)
+                          f"Restored. {message}.\n\n{place}", parent=self)
         show = box.addButton("Open folder", QMessageBox.ButtonRole.ActionRole)
         box.addButton(QMessageBox.StandardButton.Close)
         box.exec()

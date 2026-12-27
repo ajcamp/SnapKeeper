@@ -89,3 +89,64 @@ def test_verify_and_test_restore(bench):
     pack.write_bytes(data)
     out = e.verify(drive)
     assert out.status == "failed" and "damaged" in out.message
+
+
+def test_ownership_is_not_a_failure_but_damage_is(bench, tmp_path):
+    """Files belonging to another account restore fine apart from the owner.
+    restic then skips checking contents, so that has to happen here."""
+    from pathlib import Path
+
+    from snapkeeper.restic import ResticError
+    e = bench.engine
+    bench.write("docs/ünï [a] $b.bin", "z" * 3_000_000)
+    bench.write("docs/empty.txt", "")
+    bench.include("docs")
+    drive, _ = bench.new_drive()
+    snap = bench.backup(drive)
+    real, damage, extra = e.make_restic, [], []
+
+    def denied(repo):
+        restic = real(repo)
+        run = restic.run
+
+        def wrapped(*a, **k):
+            result = run(*a, **k)
+            if a[0] != "restore":
+                return result
+            for p in damage:
+                p.write_bytes(b"y" + p.read_bytes()[1:])
+            raise ResticError(1, "Fatal: There were 1 errors", [
+                ("x", "error restoring security descriptor for: x : Access is denied.")] + extra)
+        restic.run = wrapped
+        return restic
+    e.make_restic = denied
+    out = e.restore(snap, [bench.src / "docs"], tmp_path / "r1")
+    assert out.status == "ok" and out.kept == 1 and "another Windows account" in out.message
+    out = e.restore(snap, [bench.src / "docs/ünï [a] $b.bin"], tmp_path / "r2")
+    assert out.status == "ok", out.problems
+    assert e.test_restore(drive).status == "ok"
+
+    damage.append(Path(tmp_path / "r3/docs/ünï [a] $b.bin"))
+    out = e.restore(snap, [bench.src / "docs"], tmp_path / "r3")
+    assert out.status == "incomplete" and len(out.problems) == 1
+    assert "differs" in out.problems[0][1]
+    damage.clear()
+    extra.append(("y", "disk trouble"))
+    out = e.restore(snap, [bench.src / "docs"], tmp_path / "r4")
+    assert out.status == "incomplete" and out.problems == [("y", "disk trouble")]
+
+
+def test_replacing_another_accounts_file(bench):
+    """The real thing: a file we may change but whose permissions we may not."""
+    import subprocess
+    e = bench.engine
+    bench.include("docs")
+    drive, _ = bench.new_drive()
+    snap = bench.backup(drive)
+    a = bench.write("docs/a.txt", "newer")
+    # "Modify" for everyone signed in, and no special rights for the owner.
+    subprocess.run(["icacls", str(a), "/inheritance:r", "/grant", "*S-1-5-11:(M)",
+                    "*S-1-3-4:(M)"], check=True, capture_output=True)
+    out = e.restore(snap, [a], overwrite=True)
+    assert out.status == "ok" and out.kept == 1, (out.message, out.problems)
+    assert a.read_text() == "one"
