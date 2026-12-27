@@ -1,0 +1,657 @@
+"""The backup engine. No user interface here: the window, the tray icon and
+the scheduler all call this."""
+import contextlib
+import hashlib
+import ntpath
+import os
+import random
+import shutil
+import socket
+import tempfile
+import threading
+from collections import namedtuple
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from . import drives
+from .db import Database
+from .drives import DriveError
+from .paths import (escape_pattern, escape_pattern_file, from_restic, is_within,
+                    key, norm, to_restic)
+from .restic import INCOMPLETE, Restic, ResticError, Stopped
+from .rules import EXCLUDE, INCLUDE, UNDECIDED, Rules
+
+GB = 1 << 30
+
+# How a run ended
+OK = "ok"
+PARTIAL = "incomplete"          # finished, but some files had problems
+FAILED = "failed"
+FULL = "drive_full"
+UNPLUGGED = "drive_missing"
+CANCELLED = "cancelled"
+INTERRUPTED = "interrupted"     # the app or PC died part way through
+
+CatalogFile = namedtuple("CatalogFile", "path size mtime")
+
+
+class EngineError(Exception):
+    """Something the user has to sort out; the text is fit to show them."""
+
+
+@dataclass
+class Outcome:
+    run_id: int
+    status: str = OK
+    message: str = ""
+    problems: list = field(default_factory=list)    # [(item, message)]
+    snapshot_id: str = None
+
+
+def _now():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _long(path):
+    """Allow paths over 260 characters."""
+    path = str(path)
+    return path if path.startswith("\\\\") else "\\\\?\\" + ntpath.abspath(path)
+
+
+def _under(folder):
+    """SQL bounds for paths strictly below folder (']' follows '\\')."""
+    base = norm(folder).rstrip("\\")
+    return base + "\\", base + "]"
+
+
+class Engine:
+    """One Engine per data folder. Long operations take an exclusive lock."""
+
+    def __init__(self, data_dir, volumes=None, make_restic=Restic):
+        self.data_dir = Path(data_dir)
+        self.db = Database(self.data_dir / "catalog.db")
+        self.volumes = volumes or drives.Volumes()
+        self.make_restic = make_restic
+        self._busy = threading.Lock()
+        self.db.do("UPDATE runs SET status=?, finished=?, message=? WHERE status='running'",
+                   INTERRUPTED, _now(), "SnapKeeper or the PC stopped during this run")
+
+    def close(self):
+        self.db.close()
+
+    # ---- folder rules ------------------------------------------------------
+
+    def rules(self):
+        return Rules({r["path"]: r["state"] for r in self.db.all("SELECT * FROM rules")})
+
+    def set_rule(self, path, state):
+        """Include, exclude, or (UNDECIDED) forget what was decided."""
+        path = norm(path)
+        if state == UNDECIDED:
+            self.db.do("DELETE FROM rules WHERE path=?", path)
+        elif state in (INCLUDE, EXCLUDE):
+            self.db.do("INSERT INTO rules VALUES (?,?) ON CONFLICT(path) "
+                       "DO UPDATE SET state=excluded.state", path, state)
+        else:
+            raise ValueError(state)
+
+    def watch(self, path):
+        """Report undecided folders that appear directly inside path."""
+        self.db.do("INSERT OR IGNORE INTO watched VALUES (?)", norm(path))
+
+    def undecided(self):
+        return self.rules().undecided([r["path"] for r in self.db.all("SELECT path FROM watched")])
+
+    # ---- drives ------------------------------------------------------------
+
+    def connected(self):
+        """({drive id: root}, [problems]) for drives plugged in now."""
+        return drives.connected(self.volumes)
+
+    def drive(self, drive_id):
+        row = self.db.one("SELECT * FROM drives WHERE id=?", drive_id)
+        if not row:
+            raise EngineError("That drive isn't in the catalog.")
+        return row
+
+    def add_drive(self, root, name):
+        """Set up a new backup drive. Existing files on it are left alone."""
+        name = name.strip()
+        if not name:
+            raise EngineError("Give the drive a name.")
+        if self.db.one("SELECT 1 FROM drives WHERE name=?", name):
+            raise EngineError(f"There is already a drive called {name}.")
+        folder = Path(root) / drives.FOLDER
+        if drives.read_marker(root):
+            raise EngineError(f"{root} is already a SnapKeeper drive.")
+        if folder.exists() and any(folder.iterdir()):
+            raise EngineError(f"{folder} already exists and isn't empty.")
+        with self._exclusive():
+            folder.mkdir(exist_ok=True)
+            repo_id = self.make_restic(drives.repo_path(root)).init()
+            marker = drives.write_marker(root, name, repo_id)
+            self.db.do("INSERT INTO drives (id,name,repo_id) VALUES (?,?,?)",
+                       marker["id"], name, repo_id)
+            self._note_usage(marker["id"], root)
+        return marker["id"]
+
+    def adopt_drive(self, root):
+        """Take on a SnapKeeper drive this catalog doesn't know, for instance
+        after the laptop was replaced. Rebuilds its snapshot and file lists."""
+        marker = drives.read_marker(root)
+        if not marker:
+            raise EngineError(f"{root} isn't a SnapKeeper drive.")
+        if self.db.one("SELECT 1 FROM drives WHERE id=?", marker["id"]):
+            raise EngineError(f"{marker['name']} is already in the catalog.")
+        with self._exclusive():
+            restic = self._repo(root, marker["repo_id"])
+            name, n = marker["name"], 2
+            while self.db.one("SELECT 1 FROM drives WHERE name=?", name):
+                name, n = f"{marker['name']} ({n})", n + 1
+            # Keep to the folders it already holds; it may be a small drive.
+            self.db.do("INSERT INTO drives (id,name,repo_id,status,all_folders) "
+                       "VALUES (?,?,?,?,0)", marker["id"], name, marker["repo_id"],
+                       "retired" if marker["status"] == "retired" else "active")
+            newest = max(restic.snapshots(), key=lambda s: datetime.fromisoformat(s["time"]),
+                         default=None)
+            for path in newest["paths"] if newest else ():
+                self.db.do("INSERT OR IGNORE INTO drive_folders VALUES (?,?)",
+                           marker["id"], norm(path))
+            self._sync(marker["id"], restic)
+            self._note_usage(marker["id"], root)
+        return marker["id"]
+
+    def retire_drive(self, drive_id):
+        """Make a drive permanent: never written to again, still restorable."""
+        row = self.drive(drive_id)
+        root = self._locate(row)
+        drives.write_marker(root, row["name"], row["repo_id"], drive_id, "retired")
+        self.db.do("UPDATE drives SET status='retired' WHERE id=?", drive_id)
+
+    def set_drive_folders(self, drive_id, folders):
+        """Choose what goes on a drive. None means every included folder."""
+        self.drive(drive_id)
+        if folders is not None:
+            allowed = {key(r) for r in self.rules().top_roots()}
+            bad = [f for f in folders if key(f) not in allowed]
+            if bad:
+                raise EngineError(f"Not an included folder: {', '.join(bad)}")
+        with self.db.transaction() as con:
+            con.execute("UPDATE drives SET all_folders=? WHERE id=?",
+                        (folders is None, drive_id))
+            con.execute("DELETE FROM drive_folders WHERE drive_id=?", (drive_id,))
+            con.executemany("INSERT OR IGNORE INTO drive_folders VALUES (?,?)",
+                            [(drive_id, norm(f)) for f in folders or ()])
+
+    def drive_folders(self, drive_id):
+        """The folders the next backup to this drive will cover."""
+        roots = self.rules().top_roots()
+        if self.drive(drive_id)["all_folders"]:
+            return roots
+        chosen = {key(r["path"]) for r in self.db.all(
+            "SELECT path FROM drive_folders WHERE drive_id=?", drive_id)}
+        return [r for r in roots if key(r) in chosen]
+
+    def uncovered(self):
+        """Included folders that no active drive is set to receive."""
+        covered = {key(f) for d in self.db.all("SELECT id FROM drives WHERE status='active'")
+                   for f in self.drive_folders(d["id"])}
+        return [r for r in self.rules().top_roots() if key(r) not in covered]
+
+    def reserve(self, total):
+        """Space kept free on a drive: restic needs room to clean up."""
+        return min(total // 20, 10 * GB)
+
+    # ---- backup ------------------------------------------------------------
+
+    def backup(self, drive_id, progress=None, cancel=None, shadow_copy=False):
+        """Back up to one drive. shadow_copy also reads files that other
+        programs hold open, but needs administrator rights."""
+        with self._exclusive(), self._run("backup", drive_id) as out:
+            row = self.drive(drive_id)
+            if row["status"] == "retired":
+                raise EngineError(f"{row['name']} is retired, so it is never written to.")
+            wanted = self.drive_folders(drive_id)
+            if not wanted:
+                raise EngineError(f"No folders are chosen for {row['name']}.")
+            root = self._locate(row)
+            restic = self._repo(root, row["repo_id"])
+            sources = [f for f in wanted if os.path.isdir(_long(f))]
+            out.problems += [(f, "This folder no longer exists") for f in wanted
+                             if f not in sources]
+            if not sources:
+                raise EngineError("None of the chosen folders exist any more.")
+            restic.unlock_stale()
+
+            def stop_check():
+                if cancel is not None and cancel.is_set():
+                    return CANCELLED
+                try:
+                    total, free = self.volumes.usage(root)
+                except OSError:
+                    return UNPLUGGED
+                return FULL if free < self.reserve(total) else None
+
+            reason = stop_check()
+            if reason:
+                raise Stopped(reason)
+
+            added, summary = {}, {}
+
+            def message(msg):
+                kind = msg.get("message_type")
+                if kind == "verbose_status":
+                    size = msg.get("data_size_in_repo")
+                    if size and msg["action"] in ("new", "modified"):
+                        added[from_restic(msg["item"])] = size
+                elif kind == "summary":
+                    summary.update(msg)
+                elif kind == "status" and progress:
+                    progress(msg)
+
+            with tempfile.TemporaryDirectory(dir=self.data_dir) as tmp:
+                inc, exc = Path(tmp, "include.txt"), Path(tmp, "exclude.txt")
+                inc.write_text("\n".join(sources) + "\n", "utf-8")
+                patterns = self.rules().exclude_patterns(sources)
+                own = norm(Path(root).absolute() / drives.FOLDER)
+                patterns.append(escape_pattern_file(own))   # never back up the backup
+                exc.write_text("\n".join(patterns) + "\n", "utf-8")
+                args = ["backup", "--verbose=2", "--exclude-cloud-files",
+                        "--host", socket.gethostname(), "--group-by", "host",
+                        "--files-from-verbatim", inc, "--iexclude-file", exc]
+                if shadow_copy:
+                    args.append("--use-fs-snapshot")
+                result = restic.run(*args, on_message=message, stop_check=stop_check,
+                                    ok=(0, INCOMPLETE))
+            out.problems += result.errors
+            out.snapshot_id = summary.get("snapshot_id")
+            if not out.snapshot_id:
+                raise EngineError("restic finished without making a snapshot.")
+            if result.code == INCOMPLETE and not result.errors:
+                out.problems.append(("", "Some files could not be read"))
+            complete = result.code == 0 and not out.problems
+            self._sync(drive_id, restic, {out.snapshot_id: (complete, added)})
+            if not complete:
+                out.status = PARTIAL
+                out.message = f"{len(out.problems)} problem(s); everything else was backed up"
+        # After the run is recorded, so the copy on the drive includes it.
+        if out.snapshot_id:
+            try:
+                self._note_usage(drive_id, root)
+                self.db.copy_to(root / drives.FOLDER / "catalog.db")
+            except OSError as exc:
+                self._add_problem(out, "catalog.db", f"Couldn't copy the catalog to the drive: {exc}")
+        return out
+
+    def sync_drive(self, drive_id):
+        """Bring the catalog into line with what is really on the drive."""
+        with self._exclusive():
+            row = self.drive(drive_id)
+            root = self._locate(row)
+            self._sync(drive_id, self._repo(root, row["repo_id"]))
+            self._note_usage(drive_id, root)
+
+    def _sync(self, drive_id, restic, own=None):
+        """own: {snapshot id: (complete, {file: bytes added})} for snapshots
+        just made here, which we know more about than the repository does."""
+        own = own or {}
+        listed = {s["id"]: s for s in restic.snapshots()}
+        known = {r["id"]: r for r in self.db.all(
+            "SELECT * FROM snapshots WHERE drive_id=?", drive_id)}
+        with self.db.transaction() as con:
+            con.executemany("DELETE FROM snapshots WHERE id=?",
+                            [(i,) for i in known if i not in listed])
+            for sid, snap in listed.items():
+                if sid not in known:
+                    s = snap.get("summary") or {}
+                    con.execute(
+                        "INSERT INTO snapshots (id,drive_id,time,epoch,complete,files,bytes,added)"
+                        " VALUES (?,?,?,?,?,?,?,?)",
+                        (sid, drive_id, snap["time"],
+                         datetime.fromisoformat(snap["time"]).timestamp(),
+                         own[sid][0] if sid in own else None,
+                         s.get("total_files_processed"), s.get("total_bytes_processed"),
+                         s.get("data_added_packed")))
+            # Versions are recorded as runs of consecutive snapshots, so if one
+            # turns up older than those already indexed, start that drive over.
+            oldest_new = con.execute("SELECT min(epoch) FROM snapshots WHERE drive_id=? "
+                                     "AND seq IS NULL", (drive_id,)).fetchone()[0]
+            newest_old = con.execute("SELECT max(epoch) FROM snapshots WHERE drive_id=? "
+                                     "AND seq IS NOT NULL", (drive_id,)).fetchone()[0]
+            if oldest_new is not None and newest_old is not None and oldest_new < newest_old:
+                con.execute("DELETE FROM versions WHERE drive_id=?", (drive_id,))
+                con.execute("UPDATE snapshots SET seq=NULL WHERE drive_id=?", (drive_id,))
+                con.execute("UPDATE drives SET last_seq=0 WHERE id=?", (drive_id,))
+        for row in self.db.all("SELECT id FROM snapshots WHERE drive_id=? AND seq IS NULL "
+                               "ORDER BY epoch, id", drive_id):
+            self._index(drive_id, restic, listed[row["id"]], own.get(row["id"]))
+
+    def _index(self, drive_id, restic, snap, own):
+        """Record every file in a snapshot, and its per-folder totals."""
+        roots = [norm(p) for p in snap["paths"]]
+        totals = {r: [0, 0, 0] for r in roots}
+        files = []
+
+        def root_of(path):
+            return next((r for r in roots if is_within(path, r)), None)
+
+        def on_file(path, size, mtime):
+            path = from_restic(path)
+            files.append((path, size, mtime))
+            root = root_of(path)
+            if root:
+                totals[root][0] += 1
+                totals[root][1] += size
+
+        restic.files(snap["id"], on_file)
+        for path, size in (own[1] if own else {}).items():
+            root = root_of(path)
+            if root:
+                totals[root][2] += size
+
+        with self.db.transaction() as con:
+            prev = con.execute("SELECT last_seq FROM drives WHERE id=?", (drive_id,)).fetchone()[0]
+            seq = prev + 1
+            con.execute("DROP TABLE IF EXISTS temp.now")
+            con.execute("CREATE TEMP TABLE now (path TEXT PRIMARY KEY COLLATE NOCASE, "
+                        "size INTEGER, mtime TEXT) WITHOUT ROWID")
+            con.executemany("INSERT OR REPLACE INTO now VALUES (?,?,?)", files)
+            con.execute("UPDATE versions SET last=? WHERE drive_id=? AND last=? AND EXISTS "
+                        "(SELECT 1 FROM now n WHERE n.path=versions.path "
+                        "AND n.size=versions.size AND n.mtime=versions.mtime)",
+                        (seq, drive_id, prev))
+            con.execute("INSERT INTO versions SELECT ?,path,size,mtime,?,? FROM now n "
+                        "WHERE NOT EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=? "
+                        "AND v.path=n.path AND v.last=?)", (drive_id, seq, seq, drive_id, seq))
+            con.execute("DROP TABLE now")
+            con.executemany(
+                "INSERT OR REPLACE INTO snapshot_folders VALUES (?,?,?,?,?)",
+                [(snap["id"], r, n, size, add if own else None)
+                 for r, (n, size, add) in totals.items()])
+            con.execute("UPDATE snapshots SET seq=? WHERE id=?", (seq, snap["id"]))
+            con.execute("UPDATE drives SET last_seq=? WHERE id=?", (seq, drive_id))
+
+    # ---- searching the catalog (works with every drive unplugged) ----------
+
+    def snapshots(self, drive_id=None):
+        """Newest first."""
+        return self.db.all(
+            "SELECT s.*, d.name AS drive_name, d.status AS drive_status FROM snapshots s "
+            "JOIN drives d ON d.id=s.drive_id WHERE ?1 IS NULL OR s.drive_id=?1 "
+            "ORDER BY s.epoch DESC", drive_id)
+
+    def folder_sizes(self, snapshot_id):
+        return self.db.all("SELECT * FROM snapshot_folders WHERE snapshot_id=? ORDER BY path",
+                           snapshot_id)
+
+    def search(self, text, limit=500):
+        """Paths containing text, in any snapshot on any drive."""
+        for ch in "\\%_":
+            text = text.replace(ch, "\\" + ch)
+        return [r["path"] for r in self.db.all(
+            "SELECT DISTINCT v.path FROM versions v WHERE v.path LIKE ? ESCAPE '\\' AND EXISTS "
+            "(SELECT 1 FROM snapshots s WHERE s.drive_id=v.drive_id "
+            "AND s.seq BETWEEN v.first AND v.last) ORDER BY v.path LIMIT ?",
+            f"%{text}%", limit)]
+
+    def versions(self, path):
+        """Every backed-up version of a file, newest first: which drive has it,
+        and the newest snapshot there to restore it from."""
+        return self.db.all(
+            "SELECT v.path, v.size, v.mtime, d.id AS drive_id, d.name AS drive_name, "
+            "s.id AS snapshot_id, max(s.epoch) AS epoch, s.time FROM versions v "
+            "JOIN drives d ON d.id=v.drive_id JOIN snapshots s ON s.drive_id=v.drive_id "
+            "AND s.seq BETWEEN v.first AND v.last WHERE v.path=? "
+            "GROUP BY v.drive_id, v.first ORDER BY epoch DESC", norm(path))
+
+    def files_in(self, snapshot_id, path):
+        """The files at or below path in a snapshot."""
+        snap = self._snapshot(snapshot_id)
+        low, high = _under(path)
+        rows = self.db.all(
+            "SELECT path,size,mtime FROM versions WHERE drive_id=? AND ? BETWEEN first AND last "
+            "AND (path=? OR (path>=? AND path<?)) ORDER BY path",
+            snap["drive_id"], snap["seq"], norm(path), low, high)
+        return [CatalogFile(*r) for r in rows]
+
+    # ---- restore -----------------------------------------------------------
+
+    def restore(self, snapshot_id, paths, target=None, overwrite=False,
+                progress=None, cancel=None):
+        """Restore files or folders into target, or to where they came from if
+        target is None. Refuses to touch anything that already exists unless
+        overwrite is set. Every file is checked afterwards."""
+        snap = self._snapshot(snapshot_id)
+        with self._exclusive(), self._run("restore", snap["drive_id"]) as out:
+            out.snapshot_id = snapshot_id
+            row = self.drive(snap["drive_id"])
+            jobs, names, need = [], set(), 0
+            for path in map(norm, paths):
+                if ntpath.dirname(path) == path:
+                    raise EngineError(f"Choose folders inside {path}, not the whole drive.")
+                expected = self.files_in(snapshot_id, path)
+                if not expected:
+                    raise EngineError(f"{path} isn't in that snapshot, or has no files in it.")
+                path = expected[0].path[:len(path)]     # as spelled in the backup
+                parent, name = ntpath.split(path)
+                into = norm(target) if target else parent
+                dest = ntpath.join(into, name)
+                if key(dest) in names:
+                    raise EngineError(f"Two of the chosen items are called {name}. "
+                                      "Restore them separately.")
+                names.add(key(dest))
+                if not overwrite and os.path.lexists(_long(dest)):
+                    raise EngineError(f"{dest} already exists.")
+                jobs.append((path, parent, name, into, expected))
+                need += sum(f.size for f in expected)
+            if not jobs:
+                raise EngineError("Nothing was chosen to restore.")
+            place = jobs[0][3]
+            while not os.path.exists(place) and ntpath.dirname(place) != place:
+                place = ntpath.dirname(place)
+            free = shutil.disk_usage(place).free
+            if need > free:
+                raise EngineError(f"This needs {need / GB:.1f} GB, but only "
+                                  f"{free / GB:.1f} GB is free there.")
+            restic = self._repo(self._locate(row), row["repo_id"])
+
+            def stop_check():
+                return CANCELLED if cancel is not None and cancel.is_set() else None
+
+            count = 0
+            for path, parent, name, into, expected in jobs:
+                out.problems += self._restore_one(restic, snapshot_id, parent, name, into,
+                                                  expected, overwrite, progress, stop_check)
+                count += len(expected)
+            out.message = f"{count} file(s) checked"
+            if out.problems:
+                out.status = PARTIAL
+                out.message += f", {len(out.problems)} problem(s)"
+        return out
+
+    def _restore_one(self, restic, snapshot_id, parent, name, into, expected,
+                     overwrite, progress=None, stop_check=None):
+        """Restore one item; returns problems. Restoring from the parent folder
+        avoids rebuilding C\\Users\\..., which fails on Windows permissions."""
+        def message(msg):
+            if msg.get("message_type") == "status" and progress:
+                progress(msg)
+        problems = []
+        try:
+            problems += restic.run(
+                "restore", f"{snapshot_id}:{to_restic(parent)}", "--target", into,
+                "--include", "/" + escape_pattern(name), "--verify",
+                "--overwrite", "always" if overwrite else "never",
+                on_message=message, stop_check=stop_check).errors
+        except ResticError as exc:
+            problems.append((ntpath.join(parent, name), str(exc)))
+        # restic can report success having restored nothing, so look.
+        for f in expected:
+            dest = ntpath.join(into, ntpath.relpath(f.path, parent))
+            try:
+                size = os.stat(_long(dest)).st_size
+            except OSError:
+                problems.append((f.path, "Was not restored"))
+                continue
+            if size != f.size:
+                problems.append((f.path, f"Restored as {size} bytes instead of {f.size}"))
+        return problems
+
+    # ---- verification ------------------------------------------------------
+
+    def verify(self, drive_id, percent=100, cancel=None):
+        """Check the repository's structure, and read back this much of its
+        data (100 reads everything)."""
+        with self._exclusive(), self._run("verify", drive_id) as out:
+            row = self.drive(drive_id)
+            restic = self._repo(self._locate(row), row["repo_id"])
+            restic.unlock_stale()
+            args = ["check"]
+            if percent >= 100:
+                args.append("--read-data")
+            elif percent > 0:
+                args.append(f"--read-data-subset={percent}%")
+            result = restic.run(
+                *args, ok=(0, 1),
+                stop_check=lambda: CANCELLED if cancel is not None and cancel.is_set() else None)
+            if result.code:
+                out.status = FAILED
+                out.problems += result.errors
+                out.message = f"The backups on {row['name']} are damaged"
+            else:
+                out.message = f"Read back {min(percent, 100)}% of the data; no damage found"
+        return out
+
+    def test_restore(self, drive_id, samples=5, max_bytes=GB // 2):
+        """Restore a few random files to a temporary folder, and compare them
+        with the originals where those haven't changed since."""
+        with self._exclusive(), self._run("test_restore", drive_id) as out:
+            row = self.drive(drive_id)
+            snap = self.db.one("SELECT * FROM snapshots WHERE drive_id=? AND seq IS NOT NULL "
+                               "ORDER BY epoch DESC LIMIT 1", drive_id)
+            if not snap:
+                raise EngineError(f"{row['name']} has no snapshots to test.")
+            out.snapshot_id = snap["id"]
+            restic = self._repo(self._locate(row), row["repo_id"])
+            pool = [CatalogFile(*r) for r in self.db.all(
+                "SELECT path,size,mtime FROM versions WHERE drive_id=? "
+                "AND ? BETWEEN first AND last AND size<=?", drive_id, snap["seq"], max_bytes)]
+            random.shuffle(pool)
+            chosen, left = [], max_bytes
+            for f in pool:
+                if len(chosen) == samples:
+                    break
+                if f.size <= left:
+                    chosen.append(f)
+                    left -= f.size
+            if not chosen:
+                raise EngineError("There were no files small enough to test.")
+            compared = 0
+            with tempfile.TemporaryDirectory(dir=self.data_dir) as tmp:
+                for i, f in enumerate(chosen):
+                    parent, name = ntpath.split(f.path)
+                    into = norm(Path(tmp).absolute() / str(i))
+                    problems = self._restore_one(restic, snap["id"], parent, name, into, [f], False)
+                    out.problems += problems
+                    if not problems:
+                        same = self._same_as_original(ntpath.join(into, name), f.path)
+                        compared += same is not None
+                        if same is False:
+                            out.problems.append((f.path, "The restored copy differs from the original"))
+            out.message = (f"{len(chosen)} file(s) restored, "
+                           f"{compared} compared with the originals")
+            if out.problems:
+                out.status = FAILED
+        return out
+
+    @staticmethod
+    def _same_as_original(restored, original):
+        """True/False, or None if the original has changed or gone."""
+        def digest(path):
+            with open(_long(path), "rb") as f:
+                return hashlib.file_digest(f, "sha256").digest()
+        try:
+            a, b = os.stat(_long(restored)), os.stat(_long(original))
+            if (a.st_size, a.st_mtime_ns) != (b.st_size, b.st_mtime_ns):
+                return None
+            if b.st_file_attributes & 0x401000:     # online-only: don't download it
+                return None
+            return digest(restored) == digest(original)
+        except OSError:
+            return None
+
+    # ---- internals ---------------------------------------------------------
+
+    def _snapshot(self, snapshot_id):
+        row = self.db.one("SELECT * FROM snapshots WHERE id=?", snapshot_id)
+        if not row or row["seq"] is None:
+            raise EngineError("That snapshot isn't in the catalog.")
+        return row
+
+    def _locate(self, row):
+        found, problems = self.connected()
+        if row["id"] not in found:
+            clash = [p for p in problems if "copies of the same" in p]
+            raise DriveError(clash[0] if clash else f"Please plug in {row['name']}.")
+        return found[row["id"]]
+
+    def _repo(self, root, repo_id):
+        """Open a drive's repository, making sure it's the one we expect."""
+        restic = self.make_restic(drives.repo_path(root))
+        if restic.repo_id() != repo_id:
+            raise EngineError(f"The backups on {root} aren't the ones that belong to that drive.")
+        return restic
+
+    def _note_usage(self, drive_id, root):
+        total, free = self.volumes.usage(root)
+        self.db.do("UPDATE drives SET total=?, free=?, last_seen=? WHERE id=?",
+                   total, free, _now(), drive_id)
+
+    def _add_problem(self, out, item, message):
+        out.problems.append((item, message))
+        if out.status == OK:
+            out.status = PARTIAL
+        out.message = message
+        with self.db.transaction() as con:
+            con.execute("UPDATE runs SET status=?, message=? WHERE id=?",
+                        (out.status, out.message, out.run_id))
+            con.execute("INSERT INTO run_problems VALUES (?,?,?)", (out.run_id, item, message))
+
+    @contextlib.contextmanager
+    def _exclusive(self):
+        if not self._busy.acquire(blocking=False):
+            raise EngineError("SnapKeeper is already busy with another job.")
+        try:
+            yield
+        finally:
+            self._busy.release()
+
+    @contextlib.contextmanager
+    def _run(self, kind, drive_id):
+        """Record a run. Expected failures end up in the Outcome; anything
+        else is recorded as failed and raised."""
+        cur = self.db.do("INSERT INTO runs (kind,drive_id,started,status) VALUES (?,?,?,'running')",
+                         kind, drive_id, _now())
+        out = Outcome(cur.lastrowid)
+        try:
+            yield out
+        except Stopped as exc:
+            out.status = exc.reason
+            out.message = {FULL: "The drive is full", CANCELLED: "Cancelled",
+                           UNPLUGGED: "The drive was unplugged"}[exc.reason]
+        except DriveError as exc:
+            out.status, out.message = UNPLUGGED, str(exc)
+        except (EngineError, ResticError) as exc:
+            out.status, out.message = FAILED, str(exc)
+            if "not enough space on the disk" in str(exc).lower():
+                out.status = FULL
+        except BaseException as exc:
+            out.status, out.message = FAILED, f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            with self.db.transaction() as con:
+                con.execute("UPDATE runs SET finished=?, status=?, message=?, snapshot_id=? WHERE id=?",
+                            (_now(), out.status, out.message, out.snapshot_id, out.run_id))
+                con.executemany("INSERT INTO run_problems VALUES (?,?,?)",
+                                [(out.run_id, str(i), str(m)) for i, m in out.problems])
