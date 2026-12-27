@@ -91,3 +91,16 @@ def test_refuses_bad_requests(bench, helper):
             helper.backup(where, host, sources, ["x"])
     assert not bench.engine.make_restic(repo).snapshots()
     link.rmdir()
+
+
+def test_user_keeps_access_to_what_the_helper_writes(bench):
+    from snapkeeper.helper import _whoami, keep_access
+    repo = bench.tmp / "repo"
+    repo.mkdir()
+    subprocess.run(["icacls", str(repo), "/inheritance:r", "/grant", "*S-1-5-18:(OI)(CI)F"],
+                   check=True, capture_output=True)
+    keep_access(repo)
+    keep_access(repo)
+    (repo / "new").write_text("x")
+    shown = subprocess.run(["icacls", str(repo / "new")], capture_output=True, text=True).stdout
+    assert _whoami()[0].lower() + ":(i)(f)" in shown.lower()

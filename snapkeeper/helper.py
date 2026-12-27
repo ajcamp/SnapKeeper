@@ -36,6 +36,33 @@ def _alive(pid):
     return not gone
 
 
+def _whoami():
+    """(account name, security id) of the current user"""
+    text = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True,
+                          text=True, creationflags=QUIET).stdout.strip()
+    return tuple(text.strip('"').split('","'))
+
+
+def keep_access(repo):
+    """The helper runs as another account, and what it writes gets the folder's
+    inherited permissions. Make sure those include this user, or we couldn't
+    read our own backups. The user owns the folder, so needs no admin rights."""
+    fs = ctypes.create_unicode_buffer(32)
+    ctypes.windll.kernel32.GetVolumeInformationW(
+        Path(repo).anchor, None, 0, None, None, None, fs, 32)
+    if fs.value.upper() not in ("NTFS", "REFS"):
+        return                          # FAT and exFAT have no permissions
+    name, sid = _whoami()
+    shown = subprocess.run(["icacls", str(repo)], capture_output=True, text=True,
+                           creationflags=QUIET).stdout.lower()
+    if f"{name.lower()}:(oi)(ci)(f)" in shown or f"{name.lower()}:(i)(oi)(ci)(f)" in shown:
+        return
+    done = subprocess.run(["icacls", str(repo), "/grant", f"*{sid}:(OI)(CI)F", "/q"],
+                          capture_output=True, text=True, creationflags=QUIET)
+    if done.returncode:
+        raise Unavailable("Couldn't set permissions on the backup folder")
+
+
 class Helper:
     def __init__(self, home=HOME, requests=REQUESTS, start=None):
         self.home, self.requests = Path(home), Path(requests)
@@ -73,6 +100,7 @@ class Helper:
     def backup(self, repo, host, sources, patterns, on_message=None, stop_check=None,
                ok=(0,), patience=30):
         """Like Restic.run("backup", ...). Raises Unavailable if it never started."""
+        keep_access(repo)
         job = uuid.uuid4().hex
         self.requests.mkdir(parents=True, exist_ok=True)
         stop = self.requests / "stop"
@@ -132,8 +160,7 @@ class Helper:
         self.requests.mkdir(parents=True, exist_ok=True)
         log = self.requests / "install.log"
         log.unlink(missing_ok=True)
-        sid = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True,
-                             text=True, creationflags=QUIET).stdout.strip().split('"')[-2]
+        sid = _whoami()[1]
 
         def quoted(text):
             return "'" + str(text).replace("'", "''") + "'"

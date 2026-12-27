@@ -25,3 +25,11 @@ Backups are ordinary restic repositories in `X:\SnapKeeper\repo`, with no passwo
 
     restic --insecure-no-password -r X:\SnapKeeper\repo snapshots
     restic --insecure-no-password -r X:\SnapKeeper\repo restore "latest:/C/@PHOTOS" --target C:\Restored
+
+## Open files
+
+The Schedule tab can install an optional helper (`helper\`) that backs up through a
+Windows shadow copy, so files open in other programs are included. It lives in
+`C:\Program Files\SnapKeeper Helper`, runs as a scheduled task only when asked, and
+accepts nothing but a list of folders to back up. Untick the option to remove it.
+If it can't run, backups carry on without it.
