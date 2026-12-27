@@ -63,8 +63,14 @@ def test_triage_to_backup_to_restore(bench, window):
     bench.volumes.plugged.append(root)
     dialog = NewDrive(bench.engine.new_volumes())
     dialog.name.setText("Blue")
+    ok = dialog.buttons.button(dialog.buttons.StandardButton.Ok)
+    dialog.inside.setText("a/b")
+    assert not ok.isEnabled() and "can't be used" in dialog.note.text()
+    dialog.inside.setText("@@SNAP_KEEPER")
+    assert ok.isEnabled() and "@@SNAP_KEEPER\\SnapKeeper" in dialog.note.text()
     w.drives.set_up(*dialog.choice())
     wait(w, lambda: not w.jobs.busy)
+    assert (root / "@@SNAP_KEEPER/SnapKeeper/drive.json").exists()
     assert w.drives.list.count() == 1
 
     run(w, w.go)

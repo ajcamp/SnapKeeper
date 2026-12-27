@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
-from ..drives import DriveError
+from ..drives import DriveError, home, new_home
 from ..engine import EngineError
 from ..paths import key
 from ..restic import ResticError
@@ -25,10 +25,9 @@ class NewDrive(QDialog):
         self.name = QLineEdit()
         self.name.setPlaceholderText("Something to write on the label, like Blue USB")
         self.name.setMinimumWidth(320)
-        note = QLabel("Files already on the drive are left alone. Backups go in a folder "
-                      "called SnapKeeper. They have no password, so anyone holding the drive "
-                      "can read them.")
-        note.setWordWrap(True)
+        self.inside = QLineEdit()
+        self.inside.setPlaceholderText("Optional, like @@SNAP_KEEPER")
+        self.note = QLabel(wordWrap=True)
         self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                         | QDialogButtonBox.StandardButton.Cancel)
         self.buttons.accepted.connect(self.accept)
@@ -36,22 +35,33 @@ class NewDrive(QDialog):
         form = QFormLayout(self)
         form.addRow("Drive", self.where)
         form.addRow("Name", self.name)
-        form.addRow(note)
+        form.addRow("Inside folder", self.inside)
+        form.addRow(self.note)
         form.addRow(self.buttons)
         self.where.currentIndexChanged.connect(self._check)
         self.name.textChanged.connect(self._check)
+        self.inside.textChanged.connect(self._check)
         self._check()
 
     def choice(self):
-        """(root, name, True if it is already a SnapKeeper drive)"""
+        """(root, name, True if already a SnapKeeper drive, folder to put it in)"""
         root, _, _, existing = self.volumes[self.where.currentIndex()]
-        return root, self.name.text().strip(), existing is not None
+        return root, self.name.text().strip(), existing is not None, self.inside.text()
 
     def _check(self):
         existing = self.choice()[2]
         self.name.setEnabled(not existing)
+        self.inside.setEnabled(not existing)
+        root = self.choice()[0]
+        try:
+            folder = home(root) if existing else new_home(root, self.inside.text())
+            self.note.setText(f"Files already on the drive are left alone. Backups go in {folder}. "
+                              "They have no password, so anyone holding the drive can read them.")
+        except DriveError as exc:
+            self.note.setText(str(exc))
+            folder = None
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
-            existing or bool(self.name.text().strip()))
+            folder is not None and (existing or bool(self.name.text().strip())))
 
 
 class DrivesTab(QWidget):
@@ -243,10 +253,10 @@ class DrivesTab(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.set_up(*dialog.choice())
 
-    def set_up(self, root, name, existing):
+    def set_up(self, root, name, existing, inside=""):
         def work(progress, cancel):
             return (self.engine.adopt_drive(root) if existing
-                    else self.engine.add_drive(root, name))
+                    else self.engine.add_drive(root, name, inside))
 
         def failed(exc):
             if not isinstance(exc, (EngineError, DriveError, ResticError, OSError)):

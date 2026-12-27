@@ -40,7 +40,10 @@ def test_backup_through_helper(bench, helper):
     bench.write("docs/skip/no.txt", "no")
     bench.include("docs")
     e.set_rule(bench.src / "docs/skip", "exclude")
-    drive, _ = bench.new_drive()
+    root = bench.tmp / "usb"
+    root.mkdir()
+    bench.volumes.plugged.append(root)
+    drive = e.add_drive(root, "Blue", "@@SNAP_KEEPER")
     snap = bench.backup(drive)
     assert len(helper.started) == 1
     assert sorted(bench.names(snap)) == ["docs/a.txt", "docs/sub/b.txt", "docs/ünï [a] $b.txt"]

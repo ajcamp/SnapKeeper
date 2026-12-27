@@ -20,7 +20,8 @@ Run the tests from Git Bash with `bash run_tests.sh`. They only use temporary fo
 
 ## Restoring without SnapKeeper
 
-Backups are ordinary restic repositories in `X:\SnapKeeper\repo`, with no password
+Backups are ordinary restic repositories in `X:\SnapKeeper\repo` (or
+`X:\Your folder\SnapKeeper\repo`, if you chose a folder when setting up the drive), with no password
 (anyone holding the drive can read them):
 
     restic --insecure-no-password -r X:\SnapKeeper\repo snapshots

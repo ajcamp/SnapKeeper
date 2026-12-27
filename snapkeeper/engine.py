@@ -149,22 +149,23 @@ class Engine:
             raise EngineError("That drive isn't in the catalog.")
         return row
 
-    def add_drive(self, root, name):
-        """Set up a new backup drive. Existing files on it are left alone."""
+    def add_drive(self, root, name, inside=""):
+        """Set up a new backup drive. Existing files on it are left alone.
+        inside: a top folder to keep the backups in, made if need be."""
         name = name.strip()
         if not name:
             raise EngineError("Give the drive a name.")
         if self.db.one("SELECT 1 FROM drives WHERE name=?", name):
             raise EngineError(f"There is already a drive called {name}.")
-        folder = Path(root) / drives.FOLDER
+        folder = drives.new_home(root, inside)
         if drives.read_marker(root):
             raise EngineError(f"{root} is already a SnapKeeper drive.")
         if folder.exists() and any(folder.iterdir()):
             raise EngineError(f"{folder} already exists and isn't empty.")
         with self._exclusive():
-            folder.mkdir(exist_ok=True)
-            repo_id = self.make_restic(drives.repo_path(root)).init()
-            marker = drives.write_marker(root, name, repo_id)
+            folder.mkdir(parents=True, exist_ok=True)
+            repo_id = self.make_restic(folder / "repo").init()
+            marker = drives.write_marker(folder, name, repo_id)
             self.db.do("INSERT INTO drives (id,name,repo_id) VALUES (?,?,?)",
                        marker["id"], name, repo_id)
             self._note_usage(marker["id"], root)
@@ -200,7 +201,7 @@ class Engine:
         """Make a drive permanent: never written to again, still restorable."""
         row = self.drive(drive_id)
         root = self._locate(row)
-        drives.write_marker(root, row["name"], row["repo_id"], drive_id, "retired")
+        drives.write_marker(drives.home(root), row["name"], row["repo_id"], drive_id, "retired")
         self.db.do("UPDATE drives SET status='retired' WHERE id=?", drive_id)
 
     def forget_drive(self, drive_id):
@@ -295,7 +296,7 @@ class Engine:
                     progress({**msg, **extra})
 
             patterns = rules.exclude_patterns(sources)
-            own = norm(Path(root).absolute() / drives.FOLDER)
+            own = norm(drives.home(Path(root).absolute()))
             patterns.append(escape_pattern_file(own))   # never back up the backup
             host, result = socket.gethostname(), None
             if self.helper and self.helper.installed():
@@ -329,7 +330,7 @@ class Engine:
         if out.snapshot_id:
             try:
                 self._note_usage(drive_id, root)
-                self.db.copy_to(root / drives.FOLDER / "catalog.db")
+                self.db.copy_to(drives.home(root) / "catalog.db")
             except OSError as exc:
                 self._add_problem(out, "catalog.db", f"Couldn't copy the catalog to the drive: {exc}")
         return out

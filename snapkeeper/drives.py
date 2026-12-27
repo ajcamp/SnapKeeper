@@ -73,9 +73,38 @@ class Volumes:
         return u.total, u.free
 
 
+def home(root):
+    """The SnapKeeper folder on a drive: at the top, or inside any one of the
+    top folders. (Its own name is fixed, because the admin helper insists on it.)"""
+    top = Path(root) / FOLDER
+    if (top / MARKER).is_file():
+        return top
+    try:
+        with os.scandir(root) as entries:
+            found = [Path(e.path) / FOLDER for e in entries
+                     if os.path.isfile(os.path.join(e.path, FOLDER, MARKER))]
+    except OSError as exc:
+        raise DriveError(f"Can't read {root}: {exc}") from exc
+    if len(found) > 1:
+        raise DriveError(f"{root} has more than one SnapKeeper folder: "
+                         + ", ".join(map(str, sorted(found))))
+    return found[0] if found else top
+
+
+def new_home(root, inside=""):
+    """Where to put a new SnapKeeper folder, optionally inside a named one."""
+    inside = inside.strip()
+    if not inside or inside.lower() == FOLDER.lower():
+        return Path(root) / FOLDER
+    if (set(inside) & set('\\/:*?"<>|') or min(inside) < " " or inside.endswith(".")
+            or os.path.isreserved(inside)):
+        raise DriveError(f"{inside} can't be used as a folder name.")
+    return Path(root) / inside / FOLDER
+
+
 def read_marker(root):
     """The marker's contents, or None if this isn't a SnapKeeper drive."""
-    path = Path(root) / FOLDER / MARKER
+    path = home(root) / MARKER
     try:
         text = path.read_text("utf-8")
     except FileNotFoundError:
@@ -91,10 +120,10 @@ def read_marker(root):
         raise DriveError(f"{path} is damaged") from exc
 
 
-def write_marker(root, name, repo_id, drive_id=None, status="active"):
+def write_marker(folder, name, repo_id, drive_id=None, status="active"):
     data = {"id": drive_id or uuid.uuid4().hex, "name": name,
             "repo_id": repo_id, "status": status}
-    path = Path(root) / FOLDER / MARKER
+    path = Path(folder) / MARKER
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), "utf-8")
     os.replace(tmp, path)
@@ -102,7 +131,7 @@ def write_marker(root, name, repo_id, drive_id=None, status="active"):
 
 
 def repo_path(root):
-    return Path(root) / FOLDER / "repo"
+    return home(root) / "repo"
 
 
 def connected(volumes):

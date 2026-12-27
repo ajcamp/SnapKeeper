@@ -2,6 +2,7 @@ import shutil
 
 import pytest
 
+from snapkeeper.drives import DriveError
 from snapkeeper.engine import Engine, EngineError
 
 
@@ -94,3 +95,36 @@ def test_real_volume_listing_is_safe():
         assert not str(root).upper().startswith("C:")
         assert v.usage(root)[0] > 0
     connected(v)
+
+
+def test_backups_inside_a_folder_of_your_choice(bench):
+    e = bench.engine
+    bench.include("docs")
+    root = bench.tmp / "big"
+    (root / "@OLD").mkdir(parents=True)
+    (root / "@OLD/keep.txt").write_text("mine")
+    bench.volumes.plugged.append(root)
+    for bad in ("a\\b", "..", "x:", "what?", "NUL", "dots."):
+        with pytest.raises(DriveError):
+            e.add_drive(root, "Big", bad)
+    assert [p.name for p in root.iterdir()] == ["@OLD"]
+    drive = e.add_drive(root, "Big", "@@SNAP_KEEPER")
+    snap = bench.backup(drive)
+    assert sorted(p.name for p in root.iterdir()) == ["@@SNAP_KEEPER", "@OLD"]
+    home = root / "@@SNAP_KEEPER/SnapKeeper"
+    assert (home / "repo/config").exists() and (home / "catalog.db").exists()
+    with pytest.raises(EngineError):
+        e.add_drive(root, "Again")
+    # Renaming the folder later is fine.
+    (root / "@@SNAP_KEEPER").rename(root / "Backups")
+    bench.backup(drive)
+    out = e.restore(snap, [bench.src / "docs/a.txt"], bench.tmp / "out")
+    assert out.status == "ok", out.problems
+    assert e.verify(drive).status == "ok"
+    e.retire_drive(drive)
+    e.forget_drive(drive)
+    assert e.adopt_drive(root) == drive and e.drive(drive)["status"] == "retired"
+    # A copy beside it is ambiguous, so neither is used.
+    shutil.copytree(root / "Backups", root / "Copy")
+    found, problems = e.connected()
+    assert not found and "more than one" in problems[0]
