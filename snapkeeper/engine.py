@@ -197,6 +197,13 @@ class Engine:
         drives.write_marker(root, row["name"], row["repo_id"], drive_id, "retired")
         self.db.do("UPDATE drives SET status='retired' WHERE id=?", drive_id)
 
+    def forget_drive(self, drive_id):
+        """Take a drive off the list, with its snapshot and file lists. The
+        drive itself isn't touched, so it can be adopted again later."""
+        self.drive(drive_id)
+        with self._exclusive():
+            self.db.do("DELETE FROM drives WHERE id=?", drive_id)
+
     def set_drive_folders(self, drive_id, folders):
         """Choose what goes on a drive. None means every included folder."""
         self.drive(drive_id)

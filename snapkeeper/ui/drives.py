@@ -72,6 +72,10 @@ class DrivesTab(QWidget):
         left.addWidget(self.list, 1)
         left.addWidget(self.new)
 
+        self.remove = QPushButton("Remove this drive…")
+        self.remove.clicked.connect(self._remove)
+        left.addWidget(self.remove)
+
         self.title, self.facts = QLabel(), QLabel()
         self.facts.setWordWrap(True)
         self.everything = QCheckBox("Everything that is included")
@@ -132,6 +136,7 @@ class DrivesTab(QWidget):
     def _show(self, *_):
         drive_id = self.current()
         self.group.setVisible(drive_id is not None)
+        self.remove.setEnabled(drive_id is not None and not self.jobs.busy)
         if drive_id is None:
             self.title.setText("<h3>No backup drives yet</h3>")
             self.facts.setText("Plug in a USB drive or card, then choose “Set up a drive…”.")
@@ -205,6 +210,28 @@ class DrivesTab(QWidget):
         self.engine.set_drive_folders(self.current(), picked)
         self.refresh()
         self.changed.emit()
+
+    def set_busy(self, busy):
+        """Setting up and removing drives wait for the current job."""
+        self.new.setEnabled(not busy)
+        self.remove.setEnabled(not busy and self.current() is not None)
+
+    def _remove(self):
+        drive_id = self.current()
+        d, n = self.engine.drive(drive_id), len(self.engine.snapshots(drive_id))
+        held = (f"SnapKeeper will forget the {n} snapshot{'s' if n > 1 else ''} on it, so you "
+                "won't be able to search or restore them from here." if n
+                else "It has no snapshots.")
+        answer = QMessageBox.question(
+            self, "Remove this drive?", f"Take {d['name']} off SnapKeeper's list?\n\n{held}\n\n"
+            "Nothing on the drive itself is deleted. If its backups are still there, you can "
+            "bring it back with “Set up a drive…”.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        # A scheduled backup can't start while the question is up, but check.
+        if answer == QMessageBox.StandardButton.Yes and not self.jobs.busy:
+            self.engine.forget_drive(drive_id)
+            self.changed.emit()
 
     def _new(self):
         volumes = self.engine.new_volumes()

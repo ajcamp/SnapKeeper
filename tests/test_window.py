@@ -256,3 +256,26 @@ def test_progress_reports_room(bench):
     seen = []
     bench.engine.backup(drive, seen.append)
     assert seen and seen[-1]["first"] and seen[-1]["room"] == 45 * (1 << 30)
+
+
+def test_remove_a_drive(bench, window, monkeypatch):
+    w, e = window, bench.engine
+    bench.include("docs")
+    drive, root = bench.new_drive()
+    snap = bench.backup(drive)
+    w.refresh()
+    answers = [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: answers.pop(0))
+    w.drives.remove.click()
+    assert w.drives.list.count() == 1
+    w.drives.remove.click()
+    assert w.drives.list.count() == 0 and not w.drives.remove.isEnabled()
+    assert not e.snapshots() and not e.search("a.txt")
+    assert not e.db.one("SELECT 1 FROM versions") and w.target.count() == 1
+    w.drives.set_up(root, "", True)         # the backups are still on it
+    wait(w, lambda: not w.jobs.busy)
+    assert [s["id"] for s in e.snapshots()] == [snap] and e.search("a.txt")
+    # A wiped drive can be removed while it is "missing", and its name reused.
+    bench.volumes.plugged.clear()
+    e.forget_drive(drive)
+    assert bench.new_drive("Other")[0] and not e.db.one("SELECT 1 FROM drives WHERE name='Blue'")

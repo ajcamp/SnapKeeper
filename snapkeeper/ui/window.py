@@ -270,7 +270,7 @@ class MainWindow(QMainWindow):
         # Everything else stays usable. A backup has already read its folder
         # list, so changes made now count from the next one.
         self.go.setEnabled(False)
-        self.drives.new.setEnabled(False)
+        self.drives.set_busy(True)
         self.restore.set_connected(self.connected, force=True)
         self.schedule.refresh()
 
@@ -288,7 +288,7 @@ class MainWindow(QMainWindow):
     def _ended(self):
         self.bar.hide()
         self.stop.hide()
-        self.drives.new.setEnabled(True)
+        self.drives.set_busy(False)
         if self.closing:
             self.close()
             return
