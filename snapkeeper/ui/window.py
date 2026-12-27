@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QMa
 
 from .. import health, schedule
 from ..engine import CANCELLED, OK
-from .common import RED, YELLOW, Jobs, Sizes, date_text, progress_text
+from .common import RED, YELLOW, Jobs, Sizes, date_text, progress_text, size_text
 from .drives import DrivesTab
 from .folders import FoldersTab
 from .history import HistoryTab
@@ -23,6 +23,7 @@ SHOWN = 4           # issues listed in the window
 
 class MainWindow(QMainWindow):
     health = Signal(list)       # the current issues, whenever they are checked
+    succeeded = Signal(str, bool)       # a summary, and whether it was automatic
 
     def __init__(self, engine, home=None):
         super().__init__()
@@ -244,6 +245,13 @@ class MainWindow(QMainWindow):
                                 + " ".join(f"{n}: {o.message}." for n, o in bad) + "</b>")
         elif self.jobs.cancel.is_set():
             self.status.setText(f"<b style='color:{YELLOW}'>Cancelled.</b>")
+        elif outcomes:
+            lines = []
+            for name, out in outcomes:
+                snap = self.engine.db.one("SELECT * FROM snapshots WHERE id=?", out.snapshot_id)
+                lines.append(f"{snap['files']:,} files are safe on {name} "
+                             f"({size_text(snap['added'] or 0)} added)")
+            self.succeeded.emit("\n".join(lines), automatic)
 
     def _restored(self, out):
         if out.status == OK:

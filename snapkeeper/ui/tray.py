@@ -2,7 +2,7 @@
 import json
 from datetime import timedelta
 
-from PySide6.QtCore import QObject, QPointF, QSize, Qt
+from PySide6.QtCore import QObject, QPointF, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
@@ -11,6 +11,7 @@ from .common import GREEN, RED, YELLOW
 
 BLUE = "#2f7fd6"
 REMIND = timedelta(days=1)
+SHOW_SUCCESS = 60_000       # how long green shows after a good backup, in ms
 # A shape as well as a color, so it doesn't rely on telling red from green.
 MARKS = {
     "good": (GREEN, [[(9, 17), (14, 22), (23, 11)]]),
@@ -74,6 +75,11 @@ class Tray(QObject):
         self.icon.activated.connect(self._clicked)
         self.icon.messageClicked.connect(self._message_clicked)
         self.tab = None
+        # Green for a while after a good backup, even if there are folders to
+        # decide about, so that success can be seen.
+        self.success = QTimer(self, singleShot=True, interval=SHOW_SUCCESS)
+        self.success.timeout.connect(lambda: self.update(self.window.issues))
+        window.succeeded.connect(self._succeeded)
         window.health.connect(self.update)
         window.jobs.started.connect(self._busy)
         window.jobs.progress.connect(lambda _: self.icon.setToolTip(
@@ -99,13 +105,28 @@ class Tray(QObject):
         self.stop.setVisible(kind == "busy")
         self.go.setVisible(kind != "busy")
 
+    def _succeeded(self, text, automatic):
+        if any(i.level == BAD for i in self.window.issues):
+            return
+        self.success.start()
+        self._set("good", "Backup complete. " + text.replace("\n", "; "))
+        if not automatic and not self.window.isActiveWindow():
+            self.tab = "history"
+            self.message("Backup complete", text)
+
     def _busy(self, label):
+        self.success.stop()
         self._set("busy", label)
 
     def update(self, issues):
         if self.window.jobs.busy:
             return
         level = max((i.level for i in issues), default=GOOD)
+        if self.success.isActive():
+            if level < BAD:
+                self._announce(issues)
+                return
+            self.success.stop()
         more = f" (and {len(issues) - 1} more)" if len(issues) > 1 else ""
         self._set({GOOD: "good", WARN: "warn", BAD: "bad"}[level],
                   issues[0].text + more if issues else "Backups are healthy")

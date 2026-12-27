@@ -26,7 +26,11 @@ def test_colors_and_messages(bench, window):
     kinds = []
     w.jobs.started.connect(lambda _: kinds.append(tray.kind))
     run(w, w.go)
-    assert kinds == ["busy"] and tray.kind == "good" and not w.said
+    assert kinds == ["busy"] and tray.kind == "good"
+    assert w.said.pop() == ("Backup complete", w.tray.icon.toolTip().split("complete. ")[1])
+    tray.success.timeout.emit()
+    tray.success.stop()
+    w.tick()
     assert "healthy" in tray.icon.toolTip() and w.attention.isHidden()
 
     # A new folder is mentioned once.
@@ -84,3 +88,29 @@ def test_runs_when_due_and_hides_in_tray(bench, window, monkeypatch):
     assert w.isVisible() and w.tabs.currentWidget() is w.schedule
     w.quit()
     assert quits
+
+
+def test_green_after_success_even_with_folders_to_decide(bench, window):
+    w = window
+    tray = add_tray(w)
+    bench.include("docs")               # photos stays undecided
+    bench.new_drive()
+    w.refresh()
+    assert tray.kind == "warn"
+    w.said.clear()
+    run(w, w.go)
+    assert tray.kind == "good" and "2 files are safe on Blue" in tray.icon.toolTip()
+    assert [t for t, _ in w.said] == ["Backup complete"]
+    w.tick()
+    assert tray.kind == "good"
+    tray.success.setInterval(1)         # time's up: back to what needs doing
+    wait(w, lambda: tray.kind == "warn")
+    # Automatic ones turn green without a message.
+    tray.success.setInterval(60_000)
+    w.backup(automatic=[d["id"] for d in bench.engine.drives()])
+    wait(w, lambda: not w.jobs.busy)
+    assert tray.kind == "good" and len(w.said) == 1
+    # Bad news doesn't wait.
+    bench.volumes.free = 1
+    run(w, w.go)
+    assert tray.kind == "bad"
