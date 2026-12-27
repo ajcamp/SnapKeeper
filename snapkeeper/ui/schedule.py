@@ -1,0 +1,84 @@
+"""Schedule tab: when backups run by themselves."""
+from PySide6.QtCore import QTime
+from PySide6.QtWidgets import (QCheckBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+                               QTimeEdit, QVBoxLayout, QWidget)
+
+from .. import autostart, schedule
+from ..health import now
+from .common import RED
+
+
+class ScheduleTab(QWidget):
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+        self.connected = {}
+        self.on = QCheckBox("Back up every day at")
+        self.time = QTimeEdit()
+        self.time.setDisplayFormat("HH:mm")
+        row = QHBoxLayout()
+        row.addWidget(self.on)
+        row.addWidget(self.time)
+        row.addStretch(1)
+        note = QLabel("If the PC is off or the drive isn't plugged in at that time, the backup "
+                      "runs as soon as both are ready.")
+        note.setWordWrap(True)
+        self.startup = QCheckBox("Start SnapKeeper when I sign in, out of the way in the tray")
+        self.warning = QLabel(f"<span style='color:{RED}'>Without this, nothing is backed up or "
+                              "checked until you open SnapKeeper yourself.</span>")
+        settings = QGroupBox("Automatic backups")
+        box = QVBoxLayout(settings)
+        box.addLayout(row)
+        box.addWidget(note)
+        box.addSpacing(8)
+        box.addWidget(self.startup)
+        box.addWidget(self.warning)
+        self.next = QGroupBox("What happens next")
+        self.rows = QFormLayout(self.next)
+        outer = QVBoxLayout(self)
+        outer.addWidget(settings)
+        outer.addWidget(self.next)
+        outer.addStretch(1)
+        self.on.setChecked(engine.setting("schedule", "on") == "on")
+        self.time.setTime(QTime.fromString(engine.setting("time", schedule.DEFAULT_TIME), "HH:mm"))
+        self.on.toggled.connect(self._save)
+        self.time.timeChanged.connect(self._save)
+        self.startup.clicked.connect(self._startup)
+        self.refresh()
+
+    def _save(self, *_):
+        self.engine.set_setting("schedule", "on" if self.on.isChecked() else "off")
+        self.engine.set_setting("time", self.time.time().toString("HH:mm"))
+        self.refresh()
+
+    def _startup(self, on):
+        autostart.enable(on)
+        self.refresh()
+
+    def refresh(self, connected=None):
+        if connected is not None:
+            self.connected = connected
+        starts = autostart.enabled()
+        self.startup.setChecked(starts)
+        self.warning.setVisible(not starts)
+        self.time.setEnabled(self.on.isChecked())
+        while self.rows.rowCount():
+            self.rows.removeRow(0)
+        active = [d for d in self.engine.drives() if d["status"] == "active"]
+        for d in active:
+            self.rows.addRow(QLabel(f"<b>{d['name']}</b>"), QLabel(self.describe(d)))
+        if not active:
+            self.rows.addRow(QLabel("Set up a drive on the Drives tab first."))
+
+    def describe(self, d):
+        if not self.on.isChecked():
+            return "Only when you click Back up now"
+        if not self.engine.db.one("SELECT 1 FROM snapshots WHERE drive_id=?", d["id"]):
+            return "Waiting for its first backup. Choose its folders, then click Back up now"
+        clock = self.time.time().toString("HH:mm")
+        if d["id"] not in self.connected:
+            return f"The next time it is plugged in, or at {clock} if it was backed up that day"
+        if d["id"] in schedule.due(self.engine, self.connected):
+            return "In a moment"
+        today = schedule.last_slot(clock, now()).date() != now().date()
+        return f"{'Today' if today else 'Tomorrow'} at {clock}"

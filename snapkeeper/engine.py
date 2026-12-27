@@ -80,6 +80,13 @@ class Engine:
     def close(self):
         self.db.close()
 
+    def setting(self, name, default=None):
+        row = self.db.one("SELECT value FROM settings WHERE name=?", name)
+        return row["value"] if row else default
+
+    def set_setting(self, name, value):
+        self.db.do("INSERT OR REPLACE INTO settings VALUES (?,?)", name, value)
+
     # ---- folder rules ------------------------------------------------------
 
     def rules(self):
@@ -91,8 +98,9 @@ class Engine:
         if state == UNDECIDED:
             self.db.do("DELETE FROM rules WHERE path=?", path)
         elif state in (INCLUDE, EXCLUDE):
-            self.db.do("INSERT INTO rules VALUES (?,?) ON CONFLICT(path) "
-                       "DO UPDATE SET state=excluded.state", path, state)
+            self.db.do("INSERT INTO rules VALUES (?,?,?) ON CONFLICT(path) DO UPDATE "
+                       "SET state=excluded.state, since=excluded.since "
+                       "WHERE state<>excluded.state", path, state, _now())
         else:
             raise ValueError(state)
 
@@ -504,13 +512,6 @@ class Engine:
         """When this drive last had a backup with no problems, or None."""
         return self.db.one("SELECT max(finished) FROM runs WHERE kind='backup' AND status='ok' "
                            "AND drive_id=?", drive_id)[0]
-
-    def trouble(self, drive_id):
-        """What went wrong if the drive's latest backup wasn't good, or None."""
-        row = self.db.one("SELECT status, message FROM runs WHERE kind='backup' AND drive_id=? "
-                          "AND status NOT IN ('running', ?) ORDER BY id DESC LIMIT 1",
-                          drive_id, CANCELLED)
-        return row["message"] if row and row["status"] != OK else None
 
     def files_in(self, snapshot_id, path):
         """The files at or below path in a snapshot."""

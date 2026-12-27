@@ -1,27 +1,72 @@
-"""Start with: python -m snapkeeper [data folder]"""
+"""Start with: python -m snapkeeper [--hidden] [data folder]"""
+import hashlib
 import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QLockFile, QTimer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from . import firstrun
+from . import autostart, firstrun
 from .engine import Engine
+from .ui.tray import Tray
 from .ui.window import MainWindow
 
 
+def ask_running_copy(name, message=b"show"):
+    """Ask the copy that's already running to show itself. True if it heard."""
+    socket = QLocalSocket()
+    socket.connectToServer(name)
+    if not socket.waitForConnected(1500):
+        return False
+    socket.write(message)
+    socket.waitForBytesWritten(1500)
+    socket.disconnectFromServer()
+    return True
+
+
+def listen(name, window):
+    server = QLocalServer(window)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+
+    def connected():
+        socket = server.nextPendingConnection()
+        socket.disconnected.connect(socket.deleteLater)
+        window.bring_up()
+    server.newConnection.connect(connected)
+    server.listen(name)
+    return server
+
+
+def offer_autostart(engine, window):
+    """Asked once, the first time the window is opened."""
+    if engine.setting("asked_autostart") or autostart.enabled():
+        return
+    engine.set_setting("asked_autostart", "yes")
+    if QMessageBox.question(
+            window, "SnapKeeper", "Start SnapKeeper when you sign in, so that daily backups run "
+            "and problems reach you?\n\nIt sits in the tray by the clock. You can change this "
+            "on the Schedule tab.") == QMessageBox.StandardButton.Yes:
+        autostart.enable(True)
+        window.schedule.refresh()
+
+
 def main():
+    args = [a for a in sys.argv[1:] if a != "--hidden"]
+    hidden = "--hidden" in sys.argv
     app = QApplication(sys.argv)
     app.setApplicationName("SnapKeeper")
-    data = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "data")
+    data = Path(args[0] if args else Path(__file__).resolve().parent.parent / "data").resolve()
     data.mkdir(parents=True, exist_ok=True)
+    name = "SnapKeeper-" + hashlib.sha256(str(data).lower().encode()).hexdigest()[:16]
     # A second copy would take the first one's running job for a crashed one.
     lock = QLockFile(str(data / "app.lock"))
     lock.setStaleLockTime(0)
     if not lock.tryLock(0):
-        QMessageBox.information(None, "SnapKeeper", "SnapKeeper is already running.")
-        return 1
+        if not hidden and not ask_running_copy(name):
+            QMessageBox.information(None, "SnapKeeper", "SnapKeeper is already running.")
+        return 0
 
     def crashed(kind, exc, tb):
         text = "".join(traceback.format_exception(kind, exc, tb))
@@ -33,8 +78,16 @@ def main():
     engine = Engine(data)
     firstrun.apply(engine)
     window = MainWindow(engine)
-    window.show()
+    if QSystemTrayIcon.isSystemTrayAvailable() or hidden:
+        # At sign-in the taskbar may not be ready; Qt adds the icon once it is.
+        app.setQuitOnLastWindowClosed(False)
+        window.tray = Tray(engine, window)
+    server = listen(name, window)
+    if not hidden:
+        window.show()
+        QTimer.singleShot(500, lambda: offer_autostart(engine, window))
     code = app.exec()
+    server.close()
     engine.close()
     return code
 

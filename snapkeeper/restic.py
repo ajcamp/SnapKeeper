@@ -52,7 +52,9 @@ class Restic:
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=env,
             encoding="utf-8", errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW)
+            # Below normal priority, so a backup doesn't slow the PC down.
+            creationflags=subprocess.CREATE_NO_WINDOW
+            | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
 
         errors, fatal = [], []
         callback_error = []

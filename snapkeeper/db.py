@@ -8,7 +8,9 @@ import threading
 from pathlib import Path
 
 SCHEMA = """
-CREATE TABLE rules (path TEXT PRIMARY KEY COLLATE NOCASE, state TEXT NOT NULL);
+CREATE TABLE rules (path TEXT PRIMARY KEY COLLATE NOCASE, state TEXT NOT NULL,
+    since TEXT);                -- when it was decided
+CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE watched (path TEXT PRIMARY KEY COLLATE NOCASE);
 CREATE TABLE drives (
     id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -49,7 +51,13 @@ CREATE TABLE run_problems (
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     item TEXT NOT NULL, message TEXT NOT NULL);
 """
-VERSION = 1
+VERSION = 2
+UPGRADES = {    # from version: statements
+    1: """
+ALTER TABLE rules ADD COLUMN since TEXT;
+UPDATE rules SET since=strftime('%Y-%m-%dT%H:%M:%S+00:00','now');
+CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""}
 
 
 class Database:
@@ -65,7 +73,18 @@ class Database:
         have = self.con.execute("PRAGMA user_version").fetchone()[0]
         if have == 0:
             self.con.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version={VERSION}; COMMIT;")
-        elif have != VERSION:
+        while have in UPGRADES:
+            # Keep the old catalog beside the new one, in case.
+            self.copy_to(self.path.with_name(f"catalog-v{have}.db"))
+            try:
+                self.con.executescript(f"BEGIN; {UPGRADES[have]} PRAGMA user_version={have + 1}; COMMIT;")
+            except BaseException:
+                if self.con.in_transaction:
+                    self.con.execute("ROLLBACK")
+                self.con.close()
+                raise
+            have += 1
+        if have not in (0, VERSION):
             self.con.close()
             raise RuntimeError(f"{path} is catalog version {have}; expected {VERSION}")
 

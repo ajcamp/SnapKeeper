@@ -79,6 +79,8 @@ def test_locked_file_is_reported(bench):
         ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
     assert out.status == "incomplete"
     assert any("a.txt" in i + m for i, m in out.problems), out.problems
+    from snapkeeper.health import only_locked
+    assert only_locked(bench.engine, out.run_id), out.problems
     assert bench.names(out.snapshot_id) == ["docs/sub/b.txt"]
 
 

@@ -147,7 +147,7 @@ def test_problems_are_shown(bench, window):
     assert w.tabs.currentWidget() is w.history
     assert "problem" in w.status.text()
     w.refresh()     # and it stays visible until there's a good backup
-    assert "had problems" in w.status.text()
+    assert "had problems" in w.attention.text()
     assert w.history.problems.topLevelItem(0).text(0) == str(bench.src / "gone")
 
 

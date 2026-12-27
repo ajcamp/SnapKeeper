@@ -1,4 +1,5 @@
 """Shared bits: formatting, and doing slow work off the window's thread."""
+import ctypes
 import threading
 import time
 from collections import OrderedDict
@@ -98,10 +99,16 @@ class Jobs(QObject):
                 self.progress.emit(msg)
 
         def body():
+            # Don't let the PC go to sleep in the middle.
+            CONTINUOUS, SYSTEM_REQUIRED = 0x80000000, 1
+            awake = ctypes.windll.kernel32.SetThreadExecutionState
+            awake(CONTINUOUS | SYSTEM_REQUIRED)
             try:
                 result, error = work(progress, self.cancel), None
             except Exception as exc:
                 result, error = None, exc
+            finally:
+                awake(CONTINUOUS)
             self._done.emit((then, failed), result, error)
 
         self.thread = threading.Thread(target=body)
@@ -132,6 +139,7 @@ class Sizes(QObject):
         self._known, self._queue = {}, OrderedDict()
         self._wake = threading.Condition()
         self._closing = False
+        self._paused = True         # until the window is showing
         self._generation = 0
         self._thread = threading.Thread(target=self._work, daemon=True)
         self._thread.start()
@@ -153,6 +161,11 @@ class Sizes(QObject):
                 if path is None or is_within(k, path) or is_within(path, k):
                     del self._known[k]
 
+    def pause(self, paused):
+        with self._wake:
+            self._paused = paused
+            self._wake.notify()
+
     def close(self):
         with self._wake:
             self._closing = True
@@ -162,7 +175,7 @@ class Sizes(QObject):
     def _work(self):
         while True:
             with self._wake:
-                while not self._queue and not self._closing:
+                while (self._paused or not self._queue) and not self._closing:
                     self._wake.wait()
                 if self._closing:
                     return

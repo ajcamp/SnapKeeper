@@ -1,3 +1,2 @@
 @echo off
-cd /d "%~dp0"
-start "" ".venv\Scripts\pythonw.exe" -m snapkeeper
+start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0SnapKeeper.pyw"

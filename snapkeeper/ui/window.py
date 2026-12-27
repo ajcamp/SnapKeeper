@@ -1,25 +1,37 @@
 """The main window: a target and one button on top, the tabs below."""
+import html
 import os
+import re
+import time
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
                                QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
+from .. import health, schedule
 from ..engine import CANCELLED, OK
 from .common import RED, YELLOW, Jobs, Sizes, date_text, size_text
 from .drives import DrivesTab
 from .folders import FoldersTab
 from .history import HistoryTab
 from .restore import RestoreTab
+from .schedule import ScheduleTab
+
+SETTLE = 60         # seconds after starting before any automatic backup
+SHOWN = 4           # issues listed in the window
 
 
 class MainWindow(QMainWindow):
+    health = Signal(list)       # the current issues, whenever they are checked
+
     def __init__(self, engine, home=None):
         super().__init__()
         self.engine = engine
         self.setWindowTitle("SnapKeeper")
         self.resize(1120, 720)
         self.connected, self.closing = {}, False
+        self.tray, self.quitting = None, False
+        self.issues, self.started = [], time.monotonic()
         self.jobs = Jobs(self)
         self.sizes = Sizes(engine.rules, self)
 
@@ -30,7 +42,7 @@ class MainWindow(QMainWindow):
         self.go.setDefault(True)
         self.go.clicked.connect(self.backup)
         self.stop = QPushButton("Cancel")
-        self.stop.clicked.connect(self._cancel)
+        self.stop.clicked.connect(self.cancel)
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.bar = QProgressBar()
@@ -48,15 +60,21 @@ class MainWindow(QMainWindow):
         self.folders = FoldersTab(engine, self.sizes)
         self.drives = DrivesTab(engine, self.sizes, self.jobs)
         self.restore = RestoreTab(engine, self.jobs, home)
+        self.schedule = ScheduleTab(engine)
         self.history = HistoryTab(engine)
+        self.attention = QLabel()
+        self.attention.setWordWrap(True)
+        self.attention.linkActivated.connect(self.show_tab)
         self.tabs = QTabWidget()
         for tab, name in ((self.folders, "Folders"), (self.drives, "Drives"),
-                          (self.restore, "Restore"), (self.history, "History")):
+                          (self.restore, "Restore"), (self.schedule, "Schedule"),
+                          (self.history, "History")):
             self.tabs.addTab(tab, name)
         middle = QWidget()
         box = QVBoxLayout(middle)
         box.addLayout(top)
         box.addWidget(self.bar)
+        box.addWidget(self.attention)
         box.addWidget(self.tabs, 1)
         self.setCentralWidget(middle)
 
@@ -69,6 +87,9 @@ class MainWindow(QMainWindow):
         self.poll = QTimer(self, interval=4000)
         self.poll.timeout.connect(self.look_for_drives)
         self.poll.start()
+        self.minute = QTimer(self, interval=60_000)
+        self.minute.timeout.connect(self.tick)
+        self.minute.start()
         self.bar.hide()
         self.stop.hide()
         self.refresh()
@@ -82,8 +103,10 @@ class MainWindow(QMainWindow):
         self.drives.refresh(self.connected)
         self.restore.set_connected(self.connected)
         self.restore.refresh()
+        self.schedule.refresh(self.connected)
         self.history.refresh()
         self._fill_targets()
+        self.judge()
 
     def look_for_drives(self):
         if self.jobs.busy:
@@ -94,10 +117,54 @@ class MainWindow(QMainWindow):
             self.drives.refresh(connected)
             self.restore.set_connected(connected)
             self._fill_targets()
+            self.tick()
+
+    def judge(self):
+        """Work out how healthy the backups are, and tell everyone."""
+        self.issues = health.check(self.engine, self.connected, self.clashes)
+        colors = {health.BAD: RED, health.WARN: YELLOW}
+        lines = [f"<span style='color:{colors[i.level]}'>●</span> {html.escape(i.text)} "
+                 f"<a href='{i.tab}'>Show</a>" for i in self.issues[:SHOWN]]
+        if len(self.issues) > SHOWN:
+            lines.append(f"and {len(self.issues) - SHOWN} more")
+        self.attention.setText("<br>".join(lines))
+        self.attention.setVisible(bool(lines))
+        self.health.emit(self.issues)
+
+    def tick(self):
+        """Once a minute, and when a drive comes or goes."""
+        if self.jobs.busy:
+            return
+        self.schedule.refresh(self.connected)
+        self.judge()
+        # Leave alone someone who is part way through something.
+        if (time.monotonic() - self.started < SETTLE or QApplication.activeModalWidget()
+                or (self.isActiveWindow() and self.tabs.currentWidget() is self.restore)):
+            return
+        due = schedule.due(self.engine, self.connected)
+        if due:
+            self.backup(automatic=due)
+
+    def show_tab(self, name):
+        self.tabs.setCurrentWidget(getattr(self, name))
+
+    def bring_up(self, tab=None):
+        if isinstance(tab, str):
+            self.show_tab(tab)
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def plain_status(self):
+        return html.unescape(re.sub("<[^>]*>", "", self.status.text()))
 
     def _rules_changed(self):
         self.drives.refresh()
         self._update()
+        self.judge()
 
     def _fill_targets(self):
         keep = self.target.currentData()
@@ -136,18 +203,27 @@ class MainWindow(QMainWindow):
             dates = [t for t in (self.engine.last_good(d["id"]) for d in active
                                  if pick in (None, d["id"])) if t]
             text = f"Last good backup: {date_text(max(dates))}" if dates else "No good backup yet."
-            bad = [f"{d['name']}: {t}" for d in active if pick in (None, d["id"])
-                   for t in [self.engine.trouble(d["id"])] if t]
-            if bad:
-                text += (f".  <b style='color:{RED}'>Latest backup had problems (see History). "
-                         + "; ".join(bad) + "</b>")
         self.status.setText(text)
 
     # ---- jobs ----------------------------------------------------------------
 
-    def backup(self):
-        chosen = [(d["id"], d["name"]) for d in self._targets()
-                  if self.engine.drive_folders(d["id"])]
+    def backup_from_tray(self):
+        ready = [d["id"] for d in self.engine.drives() if d["status"] == "active"
+                 and d["id"] in self.connected and self.engine.drive_folders(d["id"])]
+        if ready:
+            self.backup(automatic=ready)
+        else:
+            self.bring_up("drives")     # the status line there says what's missing
+
+    def backup(self, _=False, automatic=None):
+        """automatic: the drives to use, instead of what the window shows."""
+        if self.jobs.busy:
+            return
+        if automatic is not None:
+            chosen = [(d["id"], d["name"]) for d in self.engine.drives() if d["id"] in automatic]
+        else:
+            chosen = [(d["id"], d["name"]) for d in self._targets()
+                      if self.engine.drive_folders(d["id"])]
         if not chosen:
             return
 
@@ -159,15 +235,17 @@ class MainWindow(QMainWindow):
                 outcomes.append((name, self.engine.backup(
                     drive_id, lambda msg, name=name: progress({**msg, "drive": name}), cancel)))
             return outcomes
-        self.jobs.run("Backing up to " + ", ".join(n for _, n in chosen), work, self._backed_up)
+        self.jobs.run("Backing up to " + ", ".join(n for _, n in chosen), work,
+                      lambda outcomes: self._backed_up(outcomes, automatic is not None))
 
-    def _backed_up(self, outcomes):
+    def _backed_up(self, outcomes, automatic=False):
         bad = [(n, o) for n, o in outcomes if o.status not in (OK, CANCELLED)]
         if bad:
-            self.tabs.setCurrentWidget(self.history)
+            if not automatic:
+                self.tabs.setCurrentWidget(self.history)
             self.status.setText(f"<b style='color:{RED}'>"
                                 + " ".join(f"{n}: {o.message}." for n, o in bad) + "</b>")
-        elif any(o.status == CANCELLED for _, o in outcomes):
+        elif self.jobs.cancel.is_set():
             self.status.setText(f"<b style='color:{YELLOW}'>Cancelled.</b>")
 
     def _restored(self, out):
@@ -224,22 +302,48 @@ class MainWindow(QMainWindow):
         self.sizes.forget()
         self.refresh()
 
-    def _cancel(self):
+    def cancel(self):
         self.jobs.cancel.set()
         self.stop.setEnabled(False)
         self.status.setText("Stopping…")
 
+    def showEvent(self, event):
+        self.sizes.pause(False)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self.sizes.pause(True)
+        super().hideEvent(event)
+
+    def quit(self):
+        self.quitting = True
+        if not self.close() and not self.closing:
+            self.quitting = False       # they changed their mind
+
     def closeEvent(self, event):
+        if self.tray and not self.quitting:
+            event.ignore()
+            self.hide()
+            if not self.engine.setting("told_tray"):
+                self.engine.set_setting("told_tray", "yes")
+                self.tray.message("SnapKeeper is still running", "It carries on here in the tray. "
+                                  "To see its color at a glance, drag the icon out next to the "
+                                  "clock.")
+            return
         if self.jobs.busy:
             event.ignore()
             if not self.closing and QMessageBox.question(
                     self, "SnapKeeper", "Stop the current job and close?") \
                     == QMessageBox.StandardButton.Yes:
                 self.closing = True
-                self._cancel()
+                self.cancel()
                 if not self.jobs.busy:      # it ended while the question was up
                     self.close()
             return
         self.poll.stop()
+        self.minute.stop()
         self.sizes.close()
         event.accept()
+        if self.tray:
+            self.tray.icon.hide()
+            QApplication.quit()
