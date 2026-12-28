@@ -713,29 +713,114 @@ class Engine:
                      if key(f.path) not in seen]
         return problems
 
+    # ---- making room -------------------------------------------------------
+
+    def removable(self, drive_id):
+        """The snapshots that may be removed, oldest first. Always leaves the
+        newest, and the newest one that had no problems."""
+        snaps = [s for s in reversed(self.snapshots(drive_id)) if s["seq"] is not None]
+        good = [i for i, s in enumerate(snaps) if s["complete"] != 0]
+        return snaps[:min(len(snaps) - 1, good[-1] if good else len(snaps))] if snaps else []
+
+    def only_copies(self, drive_id, snapshot_ids):
+        """Files whose only backups, on any drive, are in these snapshots,
+        which must be the drive's oldest."""
+        last = max((self._snapshot(i)["seq"] for i in snapshot_ids), default=0)
+        return [r["path"] for r in self.db.all(
+            "SELECT DISTINCT path FROM versions v WHERE drive_id=?1 AND last<=?2 "
+            "AND NOT EXISTS (SELECT 1 FROM versions o WHERE o.drive_id=?1 AND o.path=v.path "
+            "AND o.last>?2) AND NOT EXISTS (SELECT 1 FROM versions o WHERE o.drive_id IN "
+            "(SELECT id FROM drives WHERE id<>?1) AND o.path=v.path) ORDER BY path",
+            drive_id, last)]
+
+    def ways_to_make_room(self, drive_id, cancel=None):
+        """[(snapshots to remove, bytes freed)], least first. Changes nothing.
+        The first removes no snapshots, only leftovers of unfinished backups."""
+        with self._exclusive():
+            row = self.drive(drive_id)
+            root = self._locate(row)
+            restic, stop = self._repo(root, row["repo_id"]), self._stop_check(root, cancel)
+            restic.unlock_stale()
+            old = self.removable(drive_id)
+            counts, n = {0, len(old)}, 1
+            while n < len(old):
+                counts.add(n)
+                n *= 2
+            found = []
+            for n in sorted(counts):
+                freed = self._prune(restic, [s["id"] for s in old[:n]], stop, "--dry-run")
+                if freed > (found[-1][1] if found else 0):
+                    found.append((old[:n], freed))
+            return found
+
+    def make_room(self, drive_id, snapshot_ids, cancel=None):
+        """Remove these snapshots, the drive's oldest, and free their space."""
+        with self._exclusive(), self._run("cleanup", drive_id) as out:
+            row = self.drive(drive_id)
+            if row["status"] == "retired":
+                raise EngineError(f"{row['name']} is retired, so it is never written to.")
+            allowed = [s["id"] for s in self.removable(drive_id)]
+            if set(snapshot_ids) != set(allowed[:len(set(snapshot_ids))]):
+                raise EngineError("Only a drive's oldest snapshots can be removed.")
+            root = self._locate(row)
+            restic, stop = self._repo(root, row["repo_id"]), self._stop_check(root, cancel)
+            restic.unlock_stale()
+            before = self.volumes.usage(root)[1]
+            try:
+                # Rewriting half-used files needs room for the new ones first.
+                self._prune(restic, snapshot_ids, stop, f"--max-repack-size={before // 2 >> 20}M")
+            finally:
+                # Even if it was stopped, the snapshots may be gone already.
+                with contextlib.suppress(ResticError, DriveError, OSError):
+                    self._sync(drive_id, restic)
+                    self._note_usage(drive_id, root)
+            freed = max(0, self.volumes.usage(root)[1] - before)
+            out.message = (f"{len(snapshot_ids)} snapshot{'' if len(snapshot_ids) == 1 else 's'} "
+                           f"removed, {freed / GB:.1f} GB freed")
+        return out
+
+    @staticmethod
+    def _prune(restic, snapshot_ids, stop_check, *options):
+        said = {}
+        restic.run(*(["forget", "--prune"] if snapshot_ids else ["prune"]), *options, *snapshot_ids,
+                   on_message=lambda m: said.update(m) if isinstance(m, dict) and "bytes" in m else None,
+                   stop_check=stop_check)
+        size = said.get("bytes", {})
+        return size.get("remove_total", 0) + size.get("unreferenced", 0)
+
+    def room_made_since(self, run):
+        """Whether space was freed on a drive after this run of it."""
+        return bool(self.db.one("SELECT 1 FROM runs WHERE kind='cleanup' AND status='ok' "
+                                "AND drive_id=? AND id>?", run["drive_id"], run["id"]))
+
     # ---- verification ------------------------------------------------------
 
-    def verify(self, drive_id, percent=100, cancel=None):
+    def verify(self, drive_id, percent=100, cancel=None, part=None):
         """Check the repository's structure, and read back this much of its
-        data (100 reads everything)."""
+        data (100 reads everything), or one part of it: (3, 10) is the third
+        tenth."""
         with self._exclusive(), self._run("verify", drive_id) as out:
             row = self.drive(drive_id)
-            restic = self._repo(self._locate(row), row["repo_id"])
+            root = self._locate(row)
+            restic = self._repo(root, row["repo_id"])
             restic.unlock_stale()
             args = ["check"]
-            if percent >= 100:
+            if part:
+                args.append(f"--read-data-subset={part[0]}/{part[1]}")
+            elif percent >= 100:
                 args.append("--read-data")
             elif percent > 0:
                 args.append(f"--read-data-subset={percent}%")
             result = restic.run(
-                *args, ok=(0, 1),
-                stop_check=lambda: CANCELLED if cancel is not None and cancel.is_set() else None)
+                *args, ok=(0, 1), stop_check=self._stop_check(root, cancel))
             if result.code:
+                self._locate(row)       # unplugged is not the same as damaged
                 out.status = FAILED
                 out.problems += result.errors
                 out.message = f"The backups on {row['name']} are damaged"
             else:
-                out.message = f"Read back {min(percent, 100)}% of the data; no damage found"
+                much = f"part {part[0]} of {part[1]}" if part else f"{min(percent, 100)}%"
+                out.message = f"Read back {much} of the data; no damage found"
         return out
 
     def test_restore(self, drive_id, samples=5, max_bytes=GB // 2):
@@ -761,7 +846,8 @@ class Engine:
                     chosen.append(f)
                     left -= f.size
             if not chosen:
-                raise EngineError("There were no files small enough to test.")
+                out.message = "There were no files small enough to test"
+                return out
             compared = 0
             with tempfile.TemporaryDirectory(dir=self.data_dir) as tmp:
                 for i, f in enumerate(chosen):
@@ -778,8 +864,19 @@ class Engine:
             out.message = (f"{len(chosen)} file(s) restored, "
                            f"{compared} compared with the originals")
             if out.problems:
+                self._locate(row)
                 out.status = FAILED
         return out
+
+    def _stop_check(self, root, cancel):
+        def check():
+            if cancel is not None and cancel.is_set():
+                return CANCELLED
+            try:
+                self.volumes.usage(root)
+            except OSError:
+                return UNPLUGGED
+        return check
 
     @staticmethod
     def _same_as_original(restored, original):

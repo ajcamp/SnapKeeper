@@ -3,10 +3,11 @@ import os
 from datetime import datetime
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFileDialog, QHBoxLayout,
-                               QHeaderView, QLabel, QPushButton, QTreeWidget, QVBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QHBoxLayout,
+                               QHeaderView, QLabel, QMessageBox, QPushButton, QTreeWidget, QVBoxLayout,
                                QWidget)
 
+from .. import review
 from ..paths import is_within, key, norm
 from ..rules import EXCLUDE, INCLUDE, UNDECIDED
 from .common import GREEN, GREY, YELLOW, Row, date_text, dot, size_text
@@ -23,9 +24,9 @@ TIPS = {SIZE: "What a backup would cover today, without excluded folders or onli
 class FoldersTab(QWidget):
     changed = Signal()
 
-    def __init__(self, engine, sizes):
+    def __init__(self, engine, sizes, jobs, home=None):
         super().__init__()
-        self.engine, self.sizes = engine, sizes
+        self.engine, self.sizes, self.jobs, self.home = engine, sizes, jobs, home
         self.items, self.opened, self.listing = {}, None, False
         self.icons = {INCLUDE: dot(GREEN), EXCLUDE: dot(GREY), UNDECIDED: dot(YELLOW)}
 
@@ -71,6 +72,11 @@ class FoldersTab(QWidget):
         for b in (self.include, self.exclude, self.clear):
             bottom.addWidget(b)
         bottom.addStretch(1)
+        self.review = QPushButton("List what isn't backed up…")
+        self.review.setToolTip("Makes a text file of names and places, for you or Claude to look "
+                               "through. It stays on this PC.")
+        self.review.clicked.connect(self._review)
+        bottom.addWidget(self.review)
         bottom.addWidget(self.add)
 
         box = QVBoxLayout(self)
@@ -238,3 +244,46 @@ class FoldersTab(QWidget):
             self.sizes.forget(path)
             self.refresh()
             self.changed.emit()
+
+    # ---- the list of files that aren't backed up -----------------------------
+
+    def _review(self):
+        since = self.engine.setting("reviewed")
+        if since:
+            box = QMessageBox(QMessageBox.Icon.Question, "List what isn't backed up",
+                              "Which files?", parent=self)
+            new = box.addButton(f"Only new since {date_text(datetime.fromtimestamp(float(since)).astimezone().isoformat())}",
+                                QMessageBox.ButtonRole.AcceptRole)
+            every = box.addButton("All of them", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() not in (new, every):
+                return
+            since = float(since) if box.clickedButton() is new else None
+        self.make_review(since)
+
+    def make_review(self, since=None):
+        def failed(exc):
+            if not isinstance(exc, OSError):
+                raise exc
+            QMessageBox.warning(self, "SnapKeeper", f"Couldn't make the list: {exc}")
+        self.jobs.run("Listing what isn't backed up",
+                      lambda progress, cancel: review.write(self.engine, since, self.home,
+                                                            cancel.is_set),
+                      lambda made: made and self.offer_review(*made), failed)
+
+    def offer_review(self, path, files, folders):
+        box = QMessageBox(QMessageBox.Icon.Information, "List what isn't backed up",
+                          f"{files:,} file{'' if files == 1 else 's'} in {folders:,} "
+                          f"folder{'' if folders == 1 else 's'} aren't backed up.\n\n{path}\n\n"
+                          "The list has names, sizes and dates, nothing from inside the files. To "
+                          "have Claude look through it, copy its location and paste it in the chat.",
+                          parent=self)
+        show = box.addButton("Open the list", QMessageBox.ButtonRole.ActionRole)
+        copy = box.addButton("Copy its location", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is show:
+            os.startfile(path)
+        elif box.clickedButton() is copy:
+            QApplication.clipboard().setText(str(path))

@@ -23,6 +23,11 @@ Run the tests from Git Bash with `bash run_tests.sh`. They only use temporary fo
 The **Setups** tab saves your folder decisions, what goes on each drive and the daily
 schedule under a name, and brings them back later.
 
+When a drive fills up, SnapKeeper asks whether to remove its oldest snapshots or retire
+it. Once a week it reads back a tenth of each drive's backups and test-restores a few
+files. **List what isn't backed up** on the Folders tab writes names, sizes and dates to
+`data\review`, to look through for anything important.
+
 Backups are ordinary restic repositories in `X:\SnapKeeper\repo` (or
 `X:\Your folder\SnapKeeper\repo`, if you chose a folder when setting up the drive), with no password
 (anyone holding the drive can read them):

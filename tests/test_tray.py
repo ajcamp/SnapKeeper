@@ -60,6 +60,7 @@ def test_colors_and_messages(bench, window):
 
 def test_runs_when_due_and_hides_in_tray(bench, window, monkeypatch):
     w = window
+    bench.engine.set_setting("checks", "off")       # those have their own test
     bench.include("docs", "photos")
     drive, root = bench.new_drive()
     bench.backup(drive)
@@ -111,6 +112,7 @@ def test_green_after_success_even_with_folders_to_decide(bench, window):
     wait(w, lambda: not w.jobs.busy)
     assert tray.kind == "good" and len(w.said) == 1
     # Bad news doesn't wait.
+    w.drives.ask_room = lambda *_: None
     bench.volumes.free = 1
     run(w, w.go)
     assert tray.kind == "bad"

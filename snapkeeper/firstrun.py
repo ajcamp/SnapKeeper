@@ -7,6 +7,20 @@ from .rules import EXCLUDE, INCLUDE
 SYSTEM = 0x4
 
 
+def never_wanted(drive, home):
+    """Windows, programs, caches and cloud-synced folders."""
+    drive, home = Path(drive), Path(home)
+    skip = [drive / n for n in ("Windows", "Windows.old", "Program Files", "Program Files (x86)",
+                                "ProgramData", "PerfLogs", "Recovery", "$Recycle.Bin",
+                                "System Volume Information")]
+    skip += [home / n for n in ("AppData", ".cache", "iCloudDrive", "iCloudPhotos",
+                                "OneDrive", RESTORED)]
+    cloud = os.environ.get("OneDrive")
+    if cloud and Path(cloud).parent == home:
+        skip.append(Path(cloud))
+    return skip
+
+
 def apply(engine, drive="C:\\", home=None):
     """Watch the system drive and the user's own folder; exclude Windows,
     programs, caches and cloud-synced folders; include C:\\@*. Everything else
@@ -16,14 +30,7 @@ def apply(engine, drive="C:\\", home=None):
     drive, home = Path(drive), Path(home or Path.home())
     engine.watch(drive)
     engine.watch(home)
-    skip = [drive / n for n in ("Windows", "Windows.old", "Program Files", "Program Files (x86)",
-                                "ProgramData", "PerfLogs", "Recovery", "$Recycle.Bin",
-                                "System Volume Information")]
-    skip += [home / n for n in ("AppData", ".cache", "iCloudDrive", "iCloudPhotos",
-                                "OneDrive", RESTORED)]
-    cloud = os.environ.get("OneDrive")
-    if cloud and Path(cloud).parent == home:
-        skip.append(Path(cloud))
+    skip = never_wanted(drive, home)
     for entry in os.scandir(drive):
         try:
             if not entry.is_dir(follow_symlinks=False) or entry.is_junction():

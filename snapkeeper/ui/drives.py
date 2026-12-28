@@ -5,10 +5,12 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 
 from ..drives import DriveError, home, new_home
-from ..engine import EngineError
+from ..engine import CANCELLED, OK, EngineError
 from ..paths import key
-from ..restic import ResticError
+from ..restic import ResticError, Stopped
+from ..schedule import next_part
 from .common import GREEN, GREY, RED, date_text, dot, size_text
+from .room import RETIRE, MakeRoom
 
 ID = Qt.ItemDataRole.UserRole
 
@@ -66,6 +68,7 @@ class NewDrive(QDialog):
 
 class DrivesTab(QWidget):
     changed = Signal()
+    said = Signal(str, bool)        # how a job went, and whether it went badly
 
     def __init__(self, engine, sizes, jobs):
         super().__init__()
@@ -86,6 +89,15 @@ class DrivesTab(QWidget):
         self.remove.clicked.connect(self._remove)
         left.addWidget(self.remove)
 
+        self.check = QPushButton("Check the backups…")
+        self.check.clicked.connect(self._check)
+        self.room = QPushButton("Make room or retire…")
+        self.room.clicked.connect(lambda: self.make_room())
+        actions = QHBoxLayout()
+        actions.addWidget(self.check)
+        actions.addWidget(self.room)
+        actions.addStretch(1)
+
         self.title, self.facts = QLabel(), QLabel()
         self.facts.setWordWrap(True)
         self.everything = QCheckBox("Everything that is included")
@@ -102,6 +114,7 @@ class DrivesTab(QWidget):
         right = QVBoxLayout()
         right.addWidget(self.title)
         right.addWidget(self.facts)
+        right.addLayout(actions)
         right.addWidget(self.group, 1)
 
         self.uncovered = QLabel()
@@ -146,7 +159,7 @@ class DrivesTab(QWidget):
     def _show(self, *_):
         drive_id = self.current()
         self.group.setVisible(drive_id is not None)
-        self.remove.setEnabled(drive_id is not None and not self.jobs.busy)
+        self.set_busy(self.jobs.busy)
         if drive_id is None:
             self.title.setText("<h3>No backup drives yet</h3>")
             self.facts.setText("Plug in a USB drive or card, then choose “Set up a drive…”.")
@@ -224,7 +237,89 @@ class DrivesTab(QWidget):
     def set_busy(self, busy):
         """Setting up and removing drives wait for the current job."""
         self.new.setEnabled(not busy)
-        self.remove.setEnabled(not busy and self.current() is not None)
+        drive_id = self.current()
+        self.remove.setEnabled(not busy and drive_id is not None)
+        here = not busy and drive_id in self.connected
+        self.check.setEnabled(here and bool(self.engine.snapshots(drive_id)))
+        self.room.setEnabled(here and self.engine.drive(drive_id)["status"] == "active")
+
+    def select(self, drive_id):
+        for i in range(self.list.count()):
+            if self.list.item(i).data(ID) == drive_id:
+                self.list.setCurrentRow(i)
+
+    # ---- checking ------------------------------------------------------------
+
+    def _check(self):
+        box = QMessageBox(QMessageBox.Icon.Question, "Check the backups", "How thoroughly?\n\n"
+                          "Quick reads back a tenth of the data and test-restores a few files. "
+                          "SnapKeeper also does this by itself every week.\n\n"
+                          "Full reads back everything, which can take hours on a slow drive.",
+                          parent=self)
+        quick = box.addButton("Quick", QMessageBox.ButtonRole.AcceptRole)
+        full = box.addButton("Full", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() in (quick, full):
+            self.run_check(self.current(), full=box.clickedButton() is full)
+
+    def run_check(self, drive_id, full=False):
+        """Verify a drive's backups, then test-restore a few files."""
+        name = self.engine.drive(drive_id)["name"]
+
+        def work(progress, cancel):
+            done = [self.engine.verify(drive_id, cancel=cancel,
+                                       part=None if full else next_part(self.engine, drive_id))]
+            if done[0].status == OK and not cancel.is_set():
+                done.append(self.engine.test_restore(drive_id))
+            return done
+
+        def then(done):
+            bad = [o for o in done if o.status not in (OK, CANCELLED)]
+            if bad:
+                self.said.emit(f"Checking {name}: {bad[0].message}", True)
+            elif done[-1].status == OK and len(done) == 2:
+                self.said.emit(f"The backups on {name} are fine. " + ". ".join(
+                    o.message for o in done) + ".", False)
+        return self.jobs.run(f"Checking the backups on {name}", work, then)
+
+    # ---- full drives ---------------------------------------------------------
+
+    def make_room(self, drive_id=None):
+        """Work out what could be freed, then ask. Nothing is removed before that."""
+        drive_id = drive_id or self.current()
+        name = self.engine.drive(drive_id)["name"]
+
+        def work(progress, cancel):
+            return [(snaps, freed, self.engine.only_copies(drive_id, [s["id"] for s in snaps]))
+                    for snaps, freed in self.engine.ways_to_make_room(drive_id, cancel)]
+
+        def then(ways):
+            choice = self.ask_room(name, ways)
+            if choice is None or self.jobs.busy:
+                return
+            if choice == RETIRE:
+                try:
+                    self.engine.retire_drive(drive_id)
+                except (EngineError, DriveError, OSError) as exc:
+                    self.said.emit(str(exc), True)
+                self.changed.emit()
+            else:
+                self.jobs.run(f"Making room on {name}",
+                              lambda progress, cancel: self.engine.make_room(drive_id, choice, cancel),
+                              lambda out: self.said.emit(f"{name}: {out.message}", out.status != OK))
+
+        def failed(exc):
+            if isinstance(exc, Stopped):
+                return
+            if not isinstance(exc, (EngineError, DriveError, ResticError, OSError)):
+                raise exc
+            self.said.emit(f"{name}: {exc}", True)
+        self.jobs.run(f"Working out what could be freed on {name}", work, then, failed)
+
+    def ask_room(self, name, ways):
+        dialog = MakeRoom(name, ways, self)
+        return dialog.choice() if dialog.exec() == QDialog.DialogCode.Accepted else None
 
     def _remove(self):
         drive_id = self.current()

@@ -10,6 +10,7 @@ from .paths import key
 GOOD, WARN, BAD = 0, 1, 2
 STALE, VERY_STALE = timedelta(days=2), timedelta(days=7)
 LOCKED_TOO_LONG = timedelta(days=2)
+UNCHECKED = timedelta(days=30)
 
 # key stays the same while the issue does, so each one is only announced once.
 Issue = namedtuple("Issue", "level key text tab")
@@ -35,8 +36,10 @@ def only_locked(engine, run_id):
 def latest_run(engine, drive_id, kind="backup"):
     """The newest run that says anything about the state of the backups."""
     return engine.db.one(
-        "SELECT * FROM runs WHERE drive_id=? AND kind=? AND status NOT IN ('running',?,?) "
-        "ORDER BY id DESC LIMIT 1", drive_id, kind, CANCELLED, UNPLUGGED)
+        "SELECT * FROM runs WHERE drive_id=? AND kind=? AND status NOT IN ('running',?,?,?) "
+        "ORDER BY id DESC LIMIT 1", drive_id, kind, CANCELLED, UNPLUGGED,
+        # Only for backups does this matter; a check just hasn't happened.
+        INTERRUPTED if kind != "backup" else "running")
 
 
 def _names(paths, most=3):
@@ -64,6 +67,7 @@ def check(engine, connected, clashes=(), at=None):
         run = latest_run(engine, d["id"])
         if run:
             issues += _run_issue(engine, d, run, at)
+        issues += _room(engine, d, run) + _unchecked(engine, d, at)
 
     roots = engine.rules().top_roots()
     if not active:
@@ -92,6 +96,9 @@ def _run_issue(engine, d, run, at):
     if status == INTERRUPTED:
         return [Issue(WARN, tag, f"The last backup to {name} was interrupted. "
                       "It will be tried again", "history")]
+    if status == FULL and engine.room_made_since(run):
+        return [Issue(WARN, tag + ":cleared", f"{name} was full. Room has been made, so the next "
+                      "backup to it will try again", "drives")]
     if status == FULL:
         return [Issue(BAD, tag, f"{name} is full, so it can't take new backups", "drives")]
     if status == PARTIAL and only_locked(engine, run["id"]):
@@ -114,6 +121,31 @@ def _run_issue(engine, d, run, at):
         return [Issue(BAD, tag, f"The last backup to {name} had problems. {detail}{more}",
                       "history")]
     return [Issue(BAD, tag, f"The last backup to {name} failed: {run['message']}", "history")]
+
+
+def _room(engine, d, run):
+    """A warning before a drive fills up, so there is time to choose."""
+    if (run and run["status"] == FULL) or not d["total"]:
+        return []
+    reserve = engine.reserve(d["total"])
+    if d["free"] >= 2 * reserve:
+        return []
+    left = max(0, d["free"] - reserve) / (1 << 30)
+    return [Issue(WARN, f"room:{d['id']}", f"{d['name']} is almost full: room for {left:.1f} GB "
+                  "more. Make room on it, or get another drive ready", "drives")]
+
+
+def _unchecked(engine, d, at):
+    if engine.setting("checks", "on") != "on":
+        return []
+    last = engine.db.one("SELECT max(finished) FROM runs WHERE kind='verify' AND status='ok' "
+                         "AND drive_id=?", d["id"])[0]
+    if not last:
+        last = engine.db.one("SELECT min(time) FROM snapshots WHERE drive_id=?", d["id"])[0]
+    if not last or at - when(last) < UNCHECKED:
+        return []
+    return [Issue(WARN, f"unchecked:{d['id']}", f"The backups on {d['name']} haven't been checked "
+                  f"for {_days(at - when(last))}. Leave it plugged in for a while", "drives")]
 
 
 def _stale(engine, roots, active, connected, at):

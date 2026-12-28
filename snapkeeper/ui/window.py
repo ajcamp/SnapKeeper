@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QMa
                                QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import health, schedule
-from ..engine import CANCELLED, OK
+from ..engine import CANCELLED, FULL, OK
 from .common import RED, YELLOW, Jobs, Sizes, date_text, progress_text, size_text
 from .drives import DrivesTab
 from .folders import FoldersTab
@@ -59,7 +59,7 @@ class MainWindow(QMainWindow):
         top.addSpacing(12)
         top.addWidget(self.status, 1)
 
-        self.folders = FoldersTab(engine, self.sizes)
+        self.folders = FoldersTab(engine, self.sizes, self.jobs, home)
         self.drives = DrivesTab(engine, self.sizes, self.jobs)
         self.restore = RestoreTab(engine, self.jobs, home)
         self.schedule = ScheduleTab(engine, self.jobs)
@@ -87,6 +87,7 @@ class MainWindow(QMainWindow):
         self.jobs.ended.connect(self._ended)
         self.folders.changed.connect(self._rules_changed)
         self.drives.changed.connect(self.refresh)
+        self.drives.said.connect(self._said)
         self.setups.changed.connect(self.refresh)
         self.restore.finished.connect(self._restored)
         self.poll = QTimer(self, interval=4000)
@@ -145,6 +146,10 @@ class MainWindow(QMainWindow):
         due = schedule.due(self.engine, self.connected)
         if due:
             self.backup(automatic=due)
+            return
+        check = schedule.checks_due(self.engine, self.connected)
+        if check:
+            self.drives.run_check(check[0])
 
     def show_tab(self, name):
         self.tabs.setCurrentWidget(getattr(self, name))
@@ -247,6 +252,12 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentWidget(self.history)
             self.status.setText(f"<b style='color:{RED}'>"
                                 + " ".join(f"{n}: {o.message}." for n, o in bad) + "</b>")
+            full = [n for n, o in bad if o.status == FULL]
+            if full and not automatic:      # ask now, while they're here
+                drive_id = next(d["id"] for d in self.engine.drives() if d["name"] == full[0])
+                self.show_tab("drives")
+                self.drives.select(drive_id)
+                self.drives.make_room(drive_id)
         elif self.jobs.cancel.is_set():
             self.status.setText(f"<b style='color:{YELLOW}'>Cancelled.</b>")
         elif outcomes:
@@ -256,6 +267,10 @@ class MainWindow(QMainWindow):
                 lines.append(f"{snap['files']:,} files are safe on {name} "
                              f"({size_text(snap['added'] or 0)} added)")
             self.succeeded.emit("\n".join(lines), automatic)
+
+    def _said(self, text, bad):
+        text = html.escape(text)
+        self.status.setText(f"<b style='color:{RED}'>{text}</b>" if bad else text)
 
     def _restored(self, out):
         if out.status == OK:

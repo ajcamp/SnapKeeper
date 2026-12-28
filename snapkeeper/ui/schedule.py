@@ -29,8 +29,11 @@ class ScheduleTab(QWidget):
                               "checked until you open SnapKeeper yourself.</span>")
         settings = QGroupBox("Automatic backups")
         box = QVBoxLayout(settings)
+        self.checks = QCheckBox("Check the backups on each drive once a week, and test-restore a "
+                                "few files")
         box.addLayout(row)
         box.addWidget(note)
+        box.addWidget(self.checks)
         box.addSpacing(8)
         box.addWidget(self.startup)
         box.addWidget(self.warning)
@@ -49,6 +52,9 @@ class ScheduleTab(QWidget):
         outer.addStretch(1)
         self.on.toggled.connect(self._save)
         self.time.timeChanged.connect(self._save)
+        self.checks.setChecked(engine.setting("checks", "on") == "on")
+        self.checks.toggled.connect(
+            lambda on: self.engine.set_setting("checks", "on" if on else "off"))
         self.startup.clicked.connect(self._startup)
         self.refresh()
 

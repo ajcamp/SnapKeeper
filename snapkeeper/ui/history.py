@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt
 from .common import GREEN, GREY, RED, YELLOW, Row, date_text, dot
 
 KINDS = {"backup": "Backup", "restore": "Restore", "verify": "Verification",
-         "test_restore": "Test restore"}
+         "test_restore": "Test restore", "cleanup": "Making room"}
 STATUS = {"ok": ("OK", GREEN), "incomplete": ("Some problems", RED), "failed": ("Failed", RED),
           "drive_full": ("Drive full", RED), "drive_missing": ("Drive not connected", YELLOW),
           "cancelled": ("Cancelled", GREY), "interrupted": ("Interrupted", YELLOW),
