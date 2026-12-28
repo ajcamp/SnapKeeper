@@ -16,6 +16,7 @@ from .folders import FoldersTab
 from .history import HistoryTab
 from .restore import RestoreTab
 from .schedule import ScheduleTab
+from .setups import SetupsTab
 
 SETTLE = 60         # seconds after starting before any automatic backup
 SHOWN = 4           # issues listed in the window
@@ -62,6 +63,7 @@ class MainWindow(QMainWindow):
         self.drives = DrivesTab(engine, self.sizes, self.jobs)
         self.restore = RestoreTab(engine, self.jobs, home)
         self.schedule = ScheduleTab(engine, self.jobs)
+        self.setups = SetupsTab(engine, self.sizes)
         self.history = HistoryTab(engine)
         self.attention = QLabel()
         self.attention.setWordWrap(True)
@@ -69,6 +71,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         for tab, name in ((self.folders, "Folders"), (self.drives, "Drives"),
                           (self.restore, "Restore"), (self.schedule, "Schedule"),
+                          (self.setups, "Setups"),
                           (self.history, "History")):
             self.tabs.addTab(tab, name)
         middle = QWidget()
@@ -84,6 +87,7 @@ class MainWindow(QMainWindow):
         self.jobs.ended.connect(self._ended)
         self.folders.changed.connect(self._rules_changed)
         self.drives.changed.connect(self.refresh)
+        self.setups.changed.connect(self.refresh)
         self.restore.finished.connect(self._restored)
         self.poll = QTimer(self, interval=4000)
         self.poll.timeout.connect(self.look_for_drives)

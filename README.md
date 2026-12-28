@@ -20,6 +20,9 @@ Run the tests from Git Bash with `bash run_tests.sh`. They only use temporary fo
 
 ## Restoring without SnapKeeper
 
+The **Setups** tab saves your folder decisions, what goes on each drive and the daily
+schedule under a name, and brings them back later.
+
 Backups are ordinary restic repositories in `X:\SnapKeeper\repo` (or
 `X:\Your folder\SnapKeeper\repo`, if you chose a folder when setting up the drive), with no password
 (anyone holding the drive can read them):

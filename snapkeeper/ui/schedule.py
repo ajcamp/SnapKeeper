@@ -47,8 +47,6 @@ class ScheduleTab(QWidget):
         outer.addWidget(settings)
         outer.addWidget(self.next)
         outer.addStretch(1)
-        self.on.setChecked(engine.setting("schedule", "on") == "on")
-        self.time.setTime(QTime.fromString(engine.setting("time", schedule.DEFAULT_TIME), "HH:mm"))
         self.on.toggled.connect(self._save)
         self.time.timeChanged.connect(self._save)
         self.startup.clicked.connect(self._startup)
@@ -77,6 +75,13 @@ class ScheduleTab(QWidget):
     def refresh(self, connected=None):
         if connected is not None:
             self.connected = connected
+        for w in (self.on, self.time):      # a saved setup may have changed them
+            w.blockSignals(True)
+        self.on.setChecked(self.engine.setting("schedule", "on") == "on")
+        self.time.setTime(QTime.fromString(
+            self.engine.setting("time", schedule.DEFAULT_TIME), "HH:mm"))
+        for w in (self.on, self.time):
+            w.blockSignals(False)
         starts = autostart.enabled()
         self.startup.setChecked(starts)
         self.warning.setVisible(not starts)
