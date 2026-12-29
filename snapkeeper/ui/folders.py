@@ -2,23 +2,51 @@
 import os
 from datetime import datetime
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRectF, QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QHBoxLayout,
-                               QHeaderView, QLabel, QMessageBox, QPushButton, QTreeWidget, QVBoxLayout,
-                               QWidget)
+                               QHeaderView, QLabel, QMessageBox, QPushButton, QStyle, QStyledItemDelegate,
+                               QStyleOptionViewItem, QTreeWidget, QVBoxLayout, QWidget)
 
 from .. import review
 from ..paths import is_within, key, norm
 from ..rules import EXCLUDE, INCLUDE, UNDECIDED
-from .common import GREEN, GREY, YELLOW, Row, date_text, dot, size_text
+from .common import RED, Row, date_text, size_text
 
-NAME, STATE, SIZE, LAST, BACKED, ADDED, STORED = range(7)
-HEADERS = ["Folder", "Decision", "Size now", "Last backup", "In last backup",
+NAME, SIZE, LAST, BACKED, ADDED, STORED = range(6)
+HEADERS = ["Folder", "Size now", "Last backup", "In last backup",
            "Added last time", "Used on drives"]
 TIPS = {SIZE: "What a backup would cover today, without excluded folders or online-only files",
         BACKED: "Size of this folder in its newest backup",
         ADDED: "Space the newest backup of this folder took on the drive",
         STORED: "Space taken by every backed-up version of this folder, on all drives"}
+
+
+class BoxDelegate(QStyledItemDelegate):
+    """Shows a partly included folder with a grey tick, and an undecided one
+    with a red empty box."""
+    NEEDS_DECISION = Qt.ItemDataRole.UserRole + 2
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if not index.data(self.NEEDS_DECISION):
+            return
+        option = QStyleOptionViewItem(option)
+        self.initStyleOption(option, index)
+        box = option.widget.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, option.widget)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(RED), 2))
+        painter.setBrush(QColor(209, 52, 56, 45))
+        painter.drawRoundedRect(QRectF(box).adjusted(1, 1, -1, -1), 3, 3)
+        painter.restore()
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if option.checkState == Qt.CheckState.PartiallyChecked:
+            option.checkState = Qt.CheckState.Checked
+            option.palette.setColor(QPalette.ColorRole.Accent, QColor("#a6a6a6"))
 
 
 class FoldersTab(QWidget):
@@ -28,7 +56,6 @@ class FoldersTab(QWidget):
         super().__init__()
         self.engine, self.sizes, self.jobs, self.home = engine, sizes, jobs, home
         self.items, self.opened, self.listing = {}, None, False
-        self.icons = {INCLUDE: dot(GREEN), EXCLUDE: dot(GREY), UNDECIDED: dot(YELLOW)}
 
         self.banner = QLabel()
         self.only = QCheckBox("Show only undecided")
@@ -39,6 +66,10 @@ class FoldersTab(QWidget):
 
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(HEADERS)
+        self.tree.setItemDelegateForColumn(NAME, BoxDelegate(self.tree))
+        self.tree.headerItem().setToolTip(NAME, "Ticked: backed up\nGrey tick: partly backed up\n"
+                                                "Empty: not backed up\nRed: undecided, so not "
+                                                "backed up yet")
         for col, tip in TIPS.items():
             self.tree.headerItem().setToolTip(col, tip)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -46,7 +77,7 @@ class FoldersTab(QWidget):
         self.tree.setAlternatingRowColors(True)
         self.tree.header().setSectionResizeMode(NAME, QHeaderView.ResizeMode.Stretch)
         self.tree.header().setStretchLastSection(False)
-        for col, width in ((STATE, 190), (SIZE, 90), (LAST, 180), (BACKED, 105),
+        for col, width in ((SIZE, 90), (LAST, 180), (BACKED, 105),
                            (ADDED, 115), (STORED, 110)):
             self.tree.setColumnWidth(col, width)
         # Sorted only when asked, so rows don't move while sizes are filled in.
@@ -59,6 +90,7 @@ class FoldersTab(QWidget):
         header.sectionClicked.connect(self._sort_by)
         self.tree.itemExpanded.connect(self._expand)
         self.tree.itemSelectionChanged.connect(self._selection)
+        self.tree.itemChanged.connect(self._ticked)
 
         self.include = QPushButton("Include")
         self.exclude = QPushButton("Exclude")
@@ -96,7 +128,7 @@ class FoldersTab(QWidget):
         scroll = self.tree.verticalScrollBar().value()
         self.rules = self.engine.rules()
         self.watched = [r["path"] for r in self.engine.db.all("SELECT path FROM watched ORDER BY path")]
-        undecided = self.engine.undecided()
+        undecided = self.undecided = self.engine.undecided()
         self.items = {}
         self.tree.blockSignals(True)
         self.tree.clear()
@@ -125,17 +157,18 @@ class FoldersTab(QWidget):
         n = len(undecided)
         self.banner.setText(
             f"<b>{n} folder{'s need' if n != 1 else ' needs'} a decision.</b> "
-            "Undecided folders are not backed up." if n else "Every folder has been decided.")
+            "Undecided folders have a red box, and are not backed up." if n else "Every folder has been decided.")
         self._selection()
 
     def _row(self, parent, path, label):
+        blocked = QSignalBlocker(self.tree)     # only the user's ticks count
         item = Row(parent)
         item.setData(0, Row.PATH, path)
         item.setText(NAME, label)
-        item.setToolTip(NAME, path)
         item.setChildIndicatorPolicy(Row.ChildIndicatorPolicy.ShowIndicator)
         self.items[key(path)] = item
         self._describe(item)
+        blocked.unblock()
         return item
 
     def _describe(self, item):
@@ -143,21 +176,19 @@ class FoldersTab(QWidget):
         text = {INCLUDE: "Included", EXCLUDE: "Excluded", UNDECIDED: "Undecided"}[state]
         inside = self.rules.has_rules_below(path) or any(
             key(w) != key(path) and is_within(w, path) for w in self.watched)
-        icon = self.icons[state]
+        container = False
         if state == UNDECIDED and (inside or any(key(w) == key(path) for w in self.watched)):
-            text, icon = "Decided inside", None
+            text, container = "Decided inside", True
         elif state == INCLUDE and self.rules.has_rules_below(path, EXCLUDE):
             text = "Included, with exceptions"
         elif state == EXCLUDE and self.rules.has_rules_below(path, INCLUDE):
             text = "Excluded, with exceptions"
         elif self.rules.own(path) is None and state != UNDECIDED:
             text += " (from above)"
-        item.setText(STATE, text)
-        rank = 1 if text == "Decided inside" else {UNDECIDED: 0, INCLUDE: 2, EXCLUDE: 3}[state]
-        item.setData(STATE, Row.SORT, f"{rank}{text}|{path.lower()}")
-        if icon:
-            item.setIcon(STATE, icon)
-        if icon and state != EXCLUDE:
+        item.setToolTip(NAME, f"{path}\n{text}")
+        item.setCheckState(NAME, self._box(path, state))
+        item.setData(NAME, BoxDelegate.NEEDS_DECISION, state == UNDECIDED and not container)
+        if not container and state != EXCLUDE:
             self._show_size(item)
         stats = self.engine.folder_stats(path)
         if stats:
@@ -167,6 +198,11 @@ class FoldersTab(QWidget):
             item.number(BACKED, stats["bytes"])
             item.number(ADDED, stats["added"])
             item.number(STORED, stats["stored"])
+
+    def _box(self, path, state):
+        if self.rules.has_rules_below(path, EXCLUDE if state == INCLUDE else INCLUDE):
+            return Qt.CheckState.PartiallyChecked
+        return Qt.CheckState.Checked if state == INCLUDE else Qt.CheckState.Unchecked
 
     def _show_size(self, item):
         size = self.sizes.get(item.path)
@@ -180,8 +216,8 @@ class FoldersTab(QWidget):
     def _sort_by(self, col):
         """First click sorts, the second reverses, the third is back to usual."""
         up, down = Qt.SortOrder.AscendingOrder, Qt.SortOrder.DescendingOrder
-        # Biggest and newest first; names and decisions from the top.
-        turns = [up, down] if col in (NAME, STATE) else [down, up]
+        # Biggest and newest first; names from the top.
+        turns = [up, down] if col == NAME else [down, up]
         if not self.order or self.order[0] != col:
             self.order = col, turns[0]
         elif self.order[1] == turns[0]:
@@ -199,12 +235,25 @@ class FoldersTab(QWidget):
     def _expand(self, item):
         self._fill(item)
 
-    def _fill(self, item):
-        if item.childCount():
-            return
+    def look_again(self):
+        """Show folders that were made, renamed or deleted since the last look.
+        Leaves the tree alone if there are none, so a click isn't lost."""
+        empty = Row.ChildIndicatorPolicy.DontShowIndicator
+        stale = [i.path for i in self.items.values()
+                 if (i.childCount() or i.childIndicatorPolicy() == empty)
+                 and {key(p) for p in self._subfolders(i.path)}
+                 != {key(i.child(n).path) for n in range(i.childCount())}]
+        if stale or self.engine.undecided() != self.undecided:
+            for path in stale:
+                self.sizes.forget(path)
+            self.refresh()
+            self.changed.emit()
+
+    @staticmethod
+    def _subfolders(path):
         found = []
         try:
-            with os.scandir(item.path) as entries:
+            with os.scandir(path) as entries:
                 for e in entries:
                     try:
                         if e.is_dir(follow_symlinks=False) and not e.is_junction():
@@ -213,6 +262,12 @@ class FoldersTab(QWidget):
                         continue
         except OSError:
             pass
+        return found
+
+    def _fill(self, item):
+        if item.childCount():
+            return
+        found = self._subfolders(item.path)
         # Undecided first, so they can't be missed.
         for path in sorted(found, key=lambda p: (self.rules.state(p) != UNDECIDED
                                                  or self.rules.has_rules_below(p), p.lower())):
@@ -234,6 +289,26 @@ class FoldersTab(QWidget):
             self.engine.set_rule(path, state)
         for path in paths:
             self.sizes.forget(path)
+        self.refresh()
+        self.changed.emit()
+
+    def _ticked(self, item, col):
+        if col == NAME:
+            path, on = item.path, item.checkState(NAME) == Qt.CheckState.Checked
+            # Not now: this rebuilds the tree, which is still busy with the click.
+            QTimer.singleShot(0, self, lambda: self.tick(path, on))
+
+    def tick(self, path, on):
+        """The box was clicked: include or exclude the folder and all that's in it."""
+        if on and self.rules.has_rules_below(path) and QMessageBox.question(
+                self, "SnapKeeper", f"Back up everything in {path}?\n\nThis replaces the decisions "
+                "already made about folders inside it, including any that are excluded.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            self.refresh()          # put the box back
+            return
+        self.engine.set_rule_throughout(path, INCLUDE if on else EXCLUDE)
+        self.sizes.forget(path)
         self.refresh()
         self.changed.emit()
 

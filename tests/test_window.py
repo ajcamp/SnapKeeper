@@ -4,12 +4,14 @@ import time
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QMessageBox, QStyle, QStyleOptionViewItem
 
 from snapkeeper import firstrun
 from snapkeeper.paths import key
 from snapkeeper.ui.drives import NewDrive
+from snapkeeper.ui.folders import BoxDelegate
 from snapkeeper.ui.window import MainWindow
 
 
@@ -56,7 +58,7 @@ def test_triage_to_backup_to_restore(bench, window):
     w.folders.include.click()
     assert "decided" in w.folders.banner.text()
     photos = lambda: w.folders.items[key(src / "photos")]
-    wait(w, lambda: photos().text(2) == "4.9 KB")
+    wait(w, lambda: photos().text(1) == "4.9 KB")
 
     root = bench.tmp / "usb"
     root.mkdir()
@@ -75,7 +77,7 @@ def test_triage_to_backup_to_restore(bench, window):
 
     run(w, w.go)
     assert "Last good backup: Today" in w.status.text()
-    assert photos().text(4) == "4.9 KB" and photos().text(5) and photos().text(6)
+    assert photos().text(3) == "4.9 KB" and photos().text(4) and photos().text(5)
     assert w.history.list.topLevelItem(0).text(3) == "OK"
 
     # A new folder shows up as undecided.
@@ -323,7 +325,7 @@ def test_restore_several_at_once(bench, window):
 
 
 def test_sorting_the_folders(bench, window):
-    from snapkeeper.ui.folders import LAST, NAME, SIZE, STATE
+    from snapkeeper.ui.folders import LAST, NAME, SIZE
     w, tab, src = window, window.folders, bench.src
     bench.write("alpha/x.txt", "x" * 9000)
     bench.write("zebra/x.txt", "x" * 100)
@@ -343,19 +345,17 @@ def test_sorting_the_folders(bench, window):
     usual = names()
     assert usual == ["docs", "alpha", "photos", "zebra"]
     pick(tab, src / "zebra")
-    assert click(STATE) == ["docs", "photos", "zebra", "alpha"]
+    assert click(NAME) == ["alpha", "docs", "photos", "zebra"]
     assert [i.text(NAME) for i in tab.tree.selectedItems()] == ["zebra"]
     assert tab.items[key(src)].isExpanded()
-    assert click(STATE) == ["alpha", "zebra", "photos", "docs"]
-    assert click(STATE) == usual
-    assert click(SIZE)[0] == "photos"
-    assert click(NAME) == ["alpha", "docs", "photos", "zebra"]
     assert click(NAME) == ["zebra", "photos", "docs", "alpha"]
-    # Deciding keeps the order, and moves the row to its new group.
-    click(STATE)
+    assert click(NAME) == usual
+    assert click(SIZE)[0] == "photos"
+    # Deciding keeps the order.
+    assert click(NAME) == ["alpha", "docs", "photos", "zebra"]
     pick(tab, src / "docs")
     tab.exclude.click()
-    assert names() == ["photos", "zebra", "alpha", "docs"]
+    assert names() == ["alpha", "docs", "photos", "zebra"]
     # Folders opened later are sorted too, and never-backed-up ones come last.
     bench.write("photos/b/1.txt", "1")
     bench.write("photos/a/1.txt", "1")
@@ -366,3 +366,84 @@ def test_sorting_the_folders(bench, window):
     photos = tab.items[key(src / "photos")]
     photos.setExpanded(True)
     assert [photos.child(i).text(NAME) for i in range(2)] == ["b", "a"]
+
+
+def test_tick_boxes(bench, window, monkeypatch):
+    w, tab, src = window, window.folders, bench.src
+    on, part, off = (Qt.CheckState.Checked, Qt.CheckState.PartiallyChecked,
+                     Qt.CheckState.Unchecked)
+
+    def box(rel=""):
+        return tab.items[key(src / rel)].checkState(0)
+
+    def click(rel=""):
+        item = tab.items[key(src / rel)]
+        tab.tree.scrollToItem(item)
+        w.app.processEvents()
+        index = tab.tree.indexFromItem(item)
+        option = QStyleOptionViewItem()
+        tab.tree.initViewItemOption(option)
+        option.rect = tab.tree.visualItemRect(item)
+        option.rect.setRight(option.rect.left() + tab.tree.columnWidth(0) - 1)
+        tab.tree.itemDelegateForColumn(0).initStyleOption(option, index)
+        spot = tab.tree.style().subElementRect(
+            QStyle.SubElement.SE_ItemViewItemCheckIndicator, option, tab.tree).center()
+        QTest.mouseClick(tab.tree.viewport(), Qt.MouseButton.LeftButton, pos=spot)
+        w.app.processEvents()
+    answers = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: answers.pop(0))
+    assert box() == box("docs") == off and "2 folders need" in tab.banner.text()
+    red = lambda rel="": bool(tab.items[key(src / rel)].data(0, BoxDelegate.NEEDS_DECISION))
+    assert red("docs") and red("photos") and not red()
+    changes = []
+    tab.changed.connect(lambda: changes.append(1))
+    tab.items[key(src / "docs")].setExpanded(True)      # opening a folder decides nothing
+    w.app.processEvents()
+    assert not changes and "2 folders need" in tab.banner.text()
+
+    click("docs")
+    assert len(changes) == 1 and bench.engine.rules().own(src / "docs") == "include"
+    assert box("docs") == box("docs/sub") == on and box() == part
+    click("docs/sub")
+    assert box("docs/sub") == off and box("docs") == part
+    # A grey tick asks before it replaces what was decided inside.
+    answers.append(QMessageBox.StandardButton.Cancel)
+    click("docs")
+    assert box("docs") == part and box("docs/sub") == off and not answers
+    answers.append(QMessageBox.StandardButton.Yes)
+    click("docs")
+    assert box("docs") == box("docs/sub") == on and not answers
+    assert bench.engine.rules().own(src / "docs/sub") is None
+    click("docs")
+    assert box("docs") == box("docs/sub") == off
+    assert bench.engine.rules().own(src / "docs") == "exclude"
+    assert not red("docs") and red("photos")
+    assert "1 folder needs" in tab.banner.text()        # unticked, but photos is still undecided
+
+
+def test_new_folders_show_up(bench, window, monkeypatch):
+    w, tab, src = window, window.folders, bench.src
+    bench.include("docs")
+    w.refresh()
+    tab.items[key(src / "docs")].setExpanded(True)
+
+    def come_back():
+        monkeypatch.setattr(w, "isActiveWindow", lambda: True)
+        w.app.sendEvent(w, QEvent(QEvent.Type.ActivationChange))
+        w.app.processEvents()
+    come_back()
+    same = tab.items[key(src / "docs")]
+    come_back()
+    assert tab.items[key(src / "docs")] is same      # nothing new: the tree is left alone
+    (src / "Rename").mkdir()
+    (src / "docs/new").mkdir()
+    come_back()
+    assert "2 folders need" in tab.banner.text() and key(src / "Rename") in tab.items
+    assert tab.items[key(src / "docs/new")].checkState(0) == Qt.CheckState.Checked
+    (src / "Rename").rename(src / "Renamed")
+    come_back()
+    assert key(src / "Renamed") in tab.items and key(src / "Rename") not in tab.items
+    (src / "Renamed").rmdir()
+    QTest.keyClick(w, Qt.Key.Key_F5)
+    w.app.processEvents()
+    assert key(src / "Renamed") not in tab.items

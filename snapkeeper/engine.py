@@ -112,6 +112,17 @@ class Engine:
         else:
             raise ValueError(state)
 
+    def set_rule_throughout(self, path, state):
+        """Include or exclude path and everything in it, replacing any
+        decisions made further down."""
+        if state not in (INCLUDE, EXCLUDE):
+            raise ValueError(state)
+        below = [r["path"] for r in self.db.all("SELECT path FROM rules")
+                 if is_within(r["path"], path) and key(r["path"]) != key(path)]
+        with self.db.transaction() as con:
+            con.executemany("DELETE FROM rules WHERE path=?", [(p,) for p in below])
+            self.set_rule(path, state)
+
     def watch(self, path):
         """Report undecided folders that appear directly inside path."""
         self.db.do("INSERT OR IGNORE INTO watched VALUES (?)", norm(path))

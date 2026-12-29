@@ -1,4 +1,5 @@
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QInputDialog, QMessageBox
 
 from snapkeeper import setups
@@ -109,7 +110,7 @@ def test_setups_tab(bench, window, monkeypatch):        # noqa: F811
     assert "photos" in asked[-1] and "Blue will get: everything" in asked[-1]
     assert not any("Not set to go" in i.text for i in w.issues)
     assert w.drives.everything.isChecked() and w.schedule.time.time().toString("HH:mm") == "12:00"
-    assert w.folders.items[key(src / "photos")].text(1) == "Included"
+    assert w.folders.items[key(src / "photos")].checkState(0) == Qt.CheckState.Checked
     assert tab.list.count() == 2 and not tab.use.isEnabled()
     run(w, w.go)
     # Saying no changes nothing.

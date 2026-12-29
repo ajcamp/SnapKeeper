@@ -4,7 +4,8 @@ import os
 import re
 import time
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import QEvent, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
                                QProgressBar, QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
@@ -90,6 +91,7 @@ class MainWindow(QMainWindow):
         self.drives.said.connect(self._said)
         self.setups.changed.connect(self.refresh)
         self.restore.finished.connect(self._restored)
+        QShortcut(QKeySequence("F5"), self, self.reread)
         self.poll = QTimer(self, interval=4000)
         self.poll.timeout.connect(self.look_for_drives)
         self.poll.start()
@@ -113,6 +115,17 @@ class MainWindow(QMainWindow):
         self.history.refresh()
         self._fill_targets()
         self.judge()
+
+    def reread(self):
+        """F5: read everything again, and measure folders again."""
+        self.sizes.forget()
+        self.refresh()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            # They may have been making folders in Explorer.
+            QTimer.singleShot(0, self, self.folders.look_again)
 
     def look_for_drives(self):
         connected, clashes = self.engine.connected()

@@ -17,7 +17,8 @@ Run the tests from Git Bash with `bash run_tests.sh`. They only use temporary fo
 
 ## Using it
 
-Include or exclude folders on the **Folders** tab, set up a USB drive or card on the
+Tick the folders to back up on the **Folders** tab (a grey tick means only part of a
+folder is included, a red box means you haven't decided, and **Exclude** settles the ones you don't want), set up a USB drive or card on the
 **Drives** tab, then choose **Back up now**. After that it backs up every day. New folders
 are never backed up until you decide about them. The tray icon is green when all is well,
 yellow when something needs you, and red when backups have a problem.
