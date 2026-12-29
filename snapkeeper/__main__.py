@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 from . import autostart, firstrun
 from .engine import Engine
 from .helper import Helper
+from .ui import splash
 from .ui.tray import Tray
 from .ui.window import MainWindow
 
@@ -72,7 +73,11 @@ def main():
             QMessageBox.information(None, "SnapKeeper", "SnapKeeper is already running.")
         return 0
 
+    picture = None if hidden else splash.show()
+
     def crashed(kind, exc, tb):
+        if picture:
+            picture.close()     # it would cover the message
         text = "".join(traceback.format_exception(kind, exc, tb))
         with open(data / "errors.log", "a", encoding="utf-8") as log:
             log.write(text + "\n")
@@ -89,7 +94,7 @@ def main():
     server = listen(name, window)
     if not hidden:
         window.show()
-        QTimer.singleShot(500, lambda: offer_autostart(engine, window))
+        QTimer.singleShot(splash.SHOWN + 500, lambda: offer_autostart(engine, window))
     code = app.exec()
     server.close()
     engine.close()

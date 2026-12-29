@@ -650,3 +650,11 @@ def test_differing(bench):
     (src / "photos/p.jpg").unlink()
     assert "\\photos" in found()
     assert differing(files, e.rules(), look, lambda: True) is None
+
+
+def test_splash_goes_away_by_itself(window, monkeypatch):
+    from snapkeeper.ui import splash
+    monkeypatch.setattr(splash, "SHOWN", 50)
+    picture = splash.show()
+    assert picture.isVisible() and picture.pixmap().deviceIndependentSize().toSize() == splash.SIZE
+    wait(window, lambda: not picture.isVisible(), 5)
