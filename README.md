@@ -31,8 +31,9 @@ it. Once a week it reads back a tenth of each drive's backups and test-restores 
 files. **List what isn't backed up** on the Folders tab writes names, sizes and dates to
 `data\review`, to look through for anything important.
 
-On the **Restore** tab, choose a backup on the left to see its files and folders on the
-right as they were then. Searching lists only the backups that have a match.
+On the **Restore** tab, choose a backup on the right. The middle shows its files and folders
+as they were then, and the left shows the PC as it is now; opening a folder in one opens it
+in the other. What has been changed or deleted since is marked. Searching lists only the backups that have a match.
 
 ## Restoring without SnapKeeper
 

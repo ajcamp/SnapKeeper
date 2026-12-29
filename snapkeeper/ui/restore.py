@@ -1,19 +1,47 @@
-"""Restore tab: pick a backup, then files or folders in it."""
+"""Restore tab: this PC as it is now, next to what a chosen backup holds."""
 import ntpath
 import os
+import stat
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFileIconProvider, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QRadioButton, QSplitter, QTreeWidget, QVBoxLayout, QWidget)
 
 from ..firstrun import RESTORED
 from ..paths import is_within
-from .common import RED, Row, date_text
+from .common import GREY, RED, Row, date_text
 
 LIMIT = 500
+HIDDEN = stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM
+NAME, SIZE, MODIFIED, SINCE = range(4)
+DELETED, CHANGED = "Deleted", "Changed"
+WHY = {DELETED: "It is no longer in this place on the PC",
+       CHANGED: "The one on the PC now is different"}
+
+
+def look(folder):
+    """{lowercase name: (name, is_folder, size, mtime, worth showing)} of what
+    is in a folder on this PC now, or None if that can't be told."""
+    found = {}
+    try:
+        with os.scandir("\\\\?\\" + folder) as entries:
+            for e in entries:
+                info = e.stat(follow_symlinks=False)
+                link = e.is_symlink() or e.is_junction()
+                folder_too = e.is_dir()
+                found[e.name.lower()] = (
+                    e.name, folder_too, None if folder_too else info.st_size,
+                    None if folder_too else info.st_mtime,
+                    not link and info.st_file_attributes & HIDDEN != HIDDEN)
+    except (FileNotFoundError, NotADirectoryError):
+        return {} if os.path.exists(ntpath.splitdrive(folder)[0] + "\\") else None
+    except OSError:
+        return None
+    return found
 
 
 class RestoreTab(QWidget):
@@ -26,47 +54,48 @@ class RestoreTab(QWidget):
         self.wanted = set()         # what the user chose, even if this backup lacks it
         self.opened = {}            # is it a search?: folders left open
         self.text = ""              # the search being shown
+        self.on_pc = {}             # folder: look(folder)
+        self.kept = {}              # folder: what the chosen backup has in it
+        self.now_rows, self.rows = {}, {}       # lowercase path: row, in each tree
         icons = QFileIconProvider()
         self.folder_icon = icons.icon(QFileIconProvider.IconType.Folder)
         self.file_icon = icons.icon(QFileIconProvider.IconType.File)
 
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search every backup by file or folder name, or choose a backup below")
+        self.search.setPlaceholderText("Search every backup by file or folder name, or choose a backup on the right")
         self.search.setClearButtonEnabled(True)
         self.timer = QTimer(self, singleShot=True, interval=300)
         self.timer.timeout.connect(self.refresh)
         self.search.textChanged.connect(lambda: self.timer.start())
 
-        self.dates = QTreeWidget()
-        self.dates.setHeaderLabels(["1. Backup", "Drive", "Size"])
-        self.dates.setRootIsDecorated(False)
-        self.dates.setUniformRowHeights(True)
-        self.dates.setAlternatingRowColors(True)
-        self.dates.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.dates.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.dates.header().setStretchLastSection(False)
-        self.dates.setColumnWidth(1, 225)
-        self.dates.setColumnWidth(2, 80)
-        self.dates.currentItemChanged.connect(self._show)
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["2. What to restore from it", "Size", "Modified"])
-        self.tree.headerItem().setToolTip(0, "Ctrl+click or Shift+click to choose several")
-        self.tree.setUniformRowHeights(True)
-        self.tree.setAlternatingRowColors(True)
+        self.now = self._make_tree(["On this PC now", "Size", "Modified"], (65, 85))
+        self.now.headerItem().setToolTip(NAME, "Grey: not in the chosen backup\n"
+                                               "Click something to find it in the backup")
+        self.now.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.now.itemSelectionChanged.connect(self._picked_now)
+        self.tree = self._make_tree(["In the chosen backup", "Size", "Modified", "Since then"],
+                                    (65, 85, 75))
+        self.tree.headerItem().setToolTip(NAME, "Choose what to restore here. Ctrl+click or "
+                                                "Shift+click to choose several.")
+        self.tree.headerItem().setToolTip(SINCE, "What has happened on the PC since this backup.\n"
+                                                 "Open a folder to see what changed inside it.")
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.tree.header().setStretchLastSection(False)
-        self.tree.setColumnWidth(1, 80)
-        self.tree.setColumnWidth(2, 170)
-        self.tree.itemExpanded.connect(self._open)
-        self.tree.itemCollapsed.connect(self._close)
         self.tree.itemSelectionChanged.connect(self._picked)
+        for tree in (self.now, self.tree):
+            tree.setIndentation(14)
+            tree.itemExpanded.connect(self._open)
+            tree.itemCollapsed.connect(self._close)
+        self.dates = self._make_tree(["Backups", "Drive", "Size"], (125, 65))
+        self.dates.setRootIsDecorated(False)
+        self.dates.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.dates.currentItemChanged.connect(self._show)
         split = QSplitter()
-        split.addWidget(self.dates)
-        split.addWidget(self.tree)
-        split.setSizes([480, 520])
+        for tree in (self.now, self.tree, self.dates):
+            split.addWidget(tree)
+        split.setSizes([410, 490, 350])
+        split.setChildrenCollapsible(False)
 
-        self.to_folder = QRadioButton("3. Into a new folder inside")
+        self.to_folder = QRadioButton("Into a new folder inside")
         self.to_folder.setChecked(True)
         self.to_original = QRadioButton("Back where it came from")
         self.to_folder.toggled.connect(self._update)
@@ -92,6 +121,30 @@ class RestoreTab(QWidget):
         box.addLayout(place)
         box.addLayout(last)
         self.refresh()
+
+    @staticmethod
+    def _make_tree(headers, widths):
+        tree = QTreeWidget()
+        tree.setHeaderLabels(headers)
+        tree.setUniformRowHeights(True)
+        tree.setAlternatingRowColors(True)
+        tree.header().setStretchLastSection(False)
+        tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for col, width in enumerate(widths, 1):
+            tree.setColumnWidth(col, width)
+        return tree
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self, self.look_again)
+
+    def look_again(self):
+        """Show what has changed on the PC since the last look, if anything."""
+        if self.isVisible():
+            fresh = {folder: look(folder) for folder in self.on_pc}
+            if fresh != self.on_pc:
+                self.on_pc = fresh
+                self._show()
 
     def set_connected(self, connected, force=False):
         if force or connected != self.connected:
@@ -125,6 +178,7 @@ class RestoreTab(QWidget):
             self.text = text
             self.opened.pop(True, None)
             self.wanted = {p.lower() for p in self.chosen()}
+        self.on_pc.clear()
         old = self.backup()
         # Someone who hasn't chosen anything yet moves on to a newer backup.
         if old and not self.wanted and self.dates.currentItem() is self.dates.topLevelItem(0):
@@ -146,33 +200,52 @@ class RestoreTab(QWidget):
 
     def _name_drive(self, row):
         r = row.data(0, Row.PATH)
-        row.setText(1, r["drive_name"] + ("" if r["drive_id"] in self.connected
-                                          else " (not connected)"))
+        here = r["drive_id"] in self.connected
+        row.setText(1, r["drive_name"])
+        row.setToolTip(1, r["drive_name"] + ("" if here else " (not connected)"))
+        row.setForeground(1, QBrush() if here else QColor(GREY))
 
     def _show(self, *_):
-        """Show what the chosen backup holds, as it was then."""
-        scroll = self.tree.verticalScrollBar().value()
-        blocked = QSignalBlocker(self.tree)
+        """Show what the chosen backup holds, as it was then, and the PC now."""
+        pick = self.backup()
+        self.kept.clear()
+        blocked = QSignalBlocker(self.now), QSignalBlocker(self.tree)
+        scrolls = [(t, t.verticalScrollBar().value()) for t in (self.now, self.tree)]
+        self.now.clear()
         self.tree.clear()
-        if self.backup():
-            self._list()
-        opened = self.opened.get(bool(self.text), ())
-        for row in self._rows():        # rows added by _fill are visited too
+        self.now_rows, self.rows = {}, {}
+        tops = self.engine.children(pick["id"]) if pick else []
+        if False not in self.opened:    # the first time, open the drive if there's just one
+            if tops:
+                self.opened[False] = {tops[0][0].lower()} if len(tops) == 1 else set()
+        for path, *_ in tops or [(os.environ.get("SystemDrive", "C:") + "\\",)]:
+            self._row(self.now, path, True, path)
+        self._reopen(self.now, self.opened.get(False, ()))
+        if pick:
+            self._list(tops)
+        self._reopen(self.tree, self.opened.get(bool(self.text), ()),
+                     () if self.text else self.wanted)
+        for row in self._rows(self.tree.invisibleRootItem()):
+            if row.path and row.path.lower() in self.wanted:
+                row.setSelected(True)
+        for b in blocked:
+            b.unblock()
+        for tree, value in scrolls:
+            tree.verticalScrollBar().setValue(value)
+        self._find_now(scroll=False)
+        self._update()
+
+    def _reopen(self, tree, opened, wanted=()):
+        for row in self._rows(tree.invisibleRootItem()):    # visits rows added by _fill too
             if not row.path:
                 continue
             path = row.path.lower()
-            if path in opened or not self.text and any(
-                    p != path and is_within(p, path) for p in self.wanted):
+            if path in opened or any(p != path and is_within(p, path) for p in wanted):
                 self._fill(row)
             if path in opened:
                 row.setExpanded(True)
-            if path in self.wanted:
-                row.setSelected(True)
-        blocked.unblock()
-        self.tree.verticalScrollBar().setValue(scroll)
-        self._update()
 
-    def _list(self):
+    def _list(self, tops):
         snapshot = self.backup()["id"]
         if self.text:
             hits = self.engine.search(self.text, snapshot, LIMIT)
@@ -191,39 +264,154 @@ class RestoreTab(QWidget):
             if len(hits) == LIMIT:
                 Row(self.tree, [f"Only the first {LIMIT} matching files are shown"]).setDisabled(True)
         else:
-            top = self.engine.children(snapshot)
-            for path, folder, size, mtime in top:
+            for path, folder, size, mtime in tops:
                 self._row(self.tree, path, folder, path, size, mtime)
-            if len(top) == 1:
-                self._fill(self.tree.topLevelItem(0))
-                self.tree.topLevelItem(0).setExpanded(True)
 
     def _row(self, parent, path, folder, label, size=None, mtime=None):
+        """Add a row. mtime is a time stamp on the PC, and a date in a backup."""
         item = Row(parent, [label])
         item.setData(0, Row.PATH, path)
-        item.setToolTip(0, path)
         item.setIcon(0, self.folder_icon if folder else self.file_icon)
+        tip = path
         if folder:
             item.setChildIndicatorPolicy(Row.ChildIndicatorPolicy.ShowIndicator)
         else:
-            item.number(1, size)
-            item.setText(2, date_text(mtime))
+            item.number(SIZE, size)
+        if item.treeWidget() is self.now:
+            self.now_rows[path.lower()] = item
+            if not folder:
+                self._date(item, datetime.fromtimestamp(mtime))
+            if self.backup() and not self._in_backup(path):
+                for col in range(3):
+                    item.setForeground(col, QColor(GREY))
+                tip += "\nNot in this backup"
+        else:
+            self.rows.setdefault(path.lower(), item)
+            if not folder:
+                self._date(item, datetime.fromisoformat(mtime).astimezone())
+            since = self._since(path, folder, size, mtime)
+            if since:
+                item.setText(SINCE, since)
+                item.setForeground(SINCE, QColor(RED if since == DELETED else "#946200"))
+                item.setToolTip(SINCE, WHY[since])
+        item.setToolTip(0, tip)
         return item
 
+    @staticmethod
+    def _date(item, when):
+        item.setText(MODIFIED, f"{when.day} {when:%b %Y}")
+        item.setToolTip(MODIFIED, f"{when:%a} {when.day} {when:%b %Y %H:%M:%S}")
+
+    def _look(self, folder):
+        if folder not in self.on_pc:
+            self.on_pc[folder] = look(folder)
+        return self.on_pc[folder]
+
+    def _children(self, folder):
+        k = folder.lower()
+        if k not in self.kept:
+            self.kept[k] = self.engine.children(self.backup()["id"], folder)
+        return self.kept[k]
+
+    def _in_backup(self, path):
+        parent = ntpath.dirname(path)
+        if parent == path:
+            return True
+        k = parent.lower(), "names"
+        if k not in self.kept:
+            self.kept[k] = {c[0].lower() for c in self._children(parent)}
+        return path.lower() in self.kept[k]
+
+    def _since(self, path, folder, size, mtime):
+        """What has happened to it on the PC since this backup, if anything."""
+        parent, name = ntpath.split(path)
+        there = self._look(parent) if name else None
+        if there is None:
+            return ""
+        now = there.get(name.lower())
+        if not now:
+            return DELETED
+        if folder or now[1]:
+            return "" if folder == now[1] else CHANGED
+        same = size == now[2] and abs(datetime.fromisoformat(mtime).timestamp() - now[3]) < 2
+        return "" if same else CHANGED
+
     def _fill(self, item):
-        if not item.childCount():
-            for path, folder, size, mtime in self.engine.children(self.backup()["id"], item.path):
+        if item.childCount():
+            return
+        if item.treeWidget() is self.now:
+            there = [e for e in (self._look(item.path) or {}).values() if e[4]]
+            for name, folder, size, mtime, _ in sorted(there, key=lambda e: (not e[1], e[0].lower())):
+                self._row(item, ntpath.join(item.path, name), folder, name, size, mtime)
+        else:
+            for path, folder, size, mtime in self._children(item.path):
                 self._row(item, path, folder, ntpath.basename(path), size, mtime)
 
     def _open(self, item):
-        self.opened.setdefault(bool(self.text), set()).add(item.path.lower())
-        self._fill(item)
+        self._opened(item, True)
 
     def _close(self, item):
-        self.opened.setdefault(bool(self.text), set()).discard(item.path.lower())
+        self._opened(item, False)
+
+    def _opened(self, item, on):
+        """Remember it, and do the same in the other tree."""
+        path, tree = item.path.lower(), item.treeWidget()
+        left = tree is self.now
+        opened = self.opened.setdefault(bool(self.text) and not left, set())
+        (opened.add if on else opened.discard)(path)
+        if on:
+            self._fill(item)
+        twin = None if self.text else (self.rows if left else self.now_rows).get(path)
+        if twin and twin.isExpanded() != on:
+            blocked = QSignalBlocker(twin.treeWidget())
+            if on:
+                self._fill(twin)
+            twin.setExpanded(on)
+            blocked.unblock()
 
     def _picked(self):
         self.wanted = {p.lower() for p in self.chosen()}
+        self._find_now()
+        self._update()
+
+    def _find_now(self, scroll=True):
+        """Point out on the left the one thing chosen in the backup."""
+        blocked = QSignalBlocker(self.now)
+        self.now.clearSelection()
+        if len(self.wanted) == 1:
+            path, = self.wanted
+            above, folder = [], ntpath.dirname(path)
+            while folder not in above:
+                above.append(folder)
+                folder = ntpath.dirname(folder)
+            for folder in reversed(above if scroll else ()):
+                row = self.now_rows.get(folder)
+                if not row:
+                    break
+                self._fill(row)
+                row.setExpanded(True)
+                self.opened.setdefault(False, set()).add(folder)
+            row = self.now_rows.get(path)
+            if row:
+                row.setSelected(True)
+                if scroll:
+                    self.now.scrollToItem(row)
+        blocked.unblock()
+
+    def _picked_now(self):
+        """Something was clicked on the left: choose it in the backup."""
+        picked = self.now.selectedItems()
+        if not picked or self.text:     # a search lists only what matches
+            return
+        path = picked[0].path.lower()
+        self.wanted = {path}
+        blocked = QSignalBlocker(self.tree)
+        self.tree.clearSelection()
+        row = self.rows.get(path)
+        if row:
+            row.setSelected(True)
+            self.tree.scrollToItem(row)
+        blocked.unblock()
         self._update()
 
     def _update(self, *_):

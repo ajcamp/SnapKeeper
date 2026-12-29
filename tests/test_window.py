@@ -504,3 +504,76 @@ def test_restore_shows_each_backup_as_it_was(bench, window):
     assert tab.dates.topLevelItemCount() == 2 and row(src / "docs/new.txt")
     row("C:\\").setSelected(True)
     assert "whole drive" in tab.note.text() and not tab.go.isEnabled()
+
+
+def test_restore_compares_with_the_pc_now(bench, window):
+    w, src, tab = window, bench.src, window.restore
+    bench.include("docs", "photos")
+    bench.write("docs/same.txt", "same")
+    drive, _ = bench.new_drive()
+    bench.backup(drive)
+    w.refresh()
+    w.tabs.setCurrentWidget(tab)
+    w.app.processEvents()
+
+    def names(rows, path):
+        top = rows[key(path)]
+        return [top.child(i).text(0) for i in range(top.childCount())]
+
+    def since(rel):
+        return tab.rows[key(src / rel)].text(3)
+    docs = key(src / "docs")
+    for folder in [*reversed((src / "docs").parents), src / "docs"]:
+        tab.now_rows[key(folder)].setExpanded(True)     # opened on the left...
+    assert tab.rows[docs].isExpanded()                  # ...so open in the backup too
+    assert names(tab.rows, docs) == names(tab.now_rows, docs) == ["sub", "a.txt", "same.txt"]
+    assert not since("docs/a.txt") and not since("docs/same.txt")
+    tab.rows[docs].setExpanded(False)
+    assert not tab.now_rows[docs].isExpanded()
+    tab.rows[docs].setExpanded(True)
+    assert tab.now_rows[docs].isExpanded()
+
+    # Changes on the PC show up when they come back to the window.
+    same = tab.rows[docs]
+    # Other programs use the Temp folder above, so only watch our own.
+    tab.on_pc = {f: seen for f, seen in tab.on_pc.items() if key(f).startswith(key(src))}
+    assert tab.on_pc
+    tab.look_again()
+    assert tab.rows[docs] is same                       # nothing new: left alone
+    bench.write("docs/a.txt", "rather longer")
+    bench.write("docs/new.txt", "new")
+    (src / "photos/p.jpg").unlink()
+    (src / "photos").rmdir()
+    tab.look_again()
+    assert since("docs/a.txt") == "Changed" and since("photos") == "Deleted"
+    assert not since("docs/same.txt") and not since("docs")
+    assert names(tab.now_rows, docs) == ["sub", "a.txt", "new.txt", "same.txt"]
+    assert "Not in this backup" in tab.now_rows[docs + "\\new.txt"].toolTip(0)
+    assert "Not in" not in tab.now_rows[docs + "\\a.txt"].toolTip(0)
+
+    # Click on the left to choose it in the backup, and the other way round.
+    tab.now.setCurrentItem(tab.now_rows[docs + "\\a.txt"])
+    assert [key(p) for p in tab.chosen()] == [docs + "\\a.txt"] and tab.go.isEnabled()
+    tab.now.setCurrentItem(tab.now_rows[docs + "\\new.txt"])
+    assert not tab.chosen() and "isn't in this backup" in tab.note.text()
+    assert not tab.go.isEnabled()
+    tab.rows[docs + "\\same.txt"].setSelected(True)
+    assert [key(i.path) for i in tab.now.selectedItems()] == [docs + "\\same.txt"]
+
+    # Restoring something deleted puts it back, and clears the mark.
+    tab.tree.clearSelection()
+    tab.rows[key(src / "photos")].setSelected(True)
+    assert not tab.now.selectedItems()
+    tab.to_original.setChecked(True)
+    run(w, tab.go)
+    assert (src / "photos/p.jpg").exists() and not since("photos")
+
+    # A search hit is pointed out on the left, wherever it is.
+    tab.now_rows[docs].setExpanded(False)
+    tab.search.setText("b.txt")
+    tab.refresh()
+    tab.tree.topLevelItem(0).setSelected(True)
+    assert [key(i.path) for i in tab.now.selectedItems()] == [docs + "\\sub\\b.txt"]
+    tab.search.clear()
+    tab.refresh()
+    assert tab.rows[docs + "\\sub"].isExpanded() and len(tab.chosen()) == 1

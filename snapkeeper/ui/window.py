@@ -31,7 +31,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.engine = engine
         self.setWindowTitle("SnapKeeper")
-        self.resize(1120, 720)
+        self.resize(1280, 720)
         self.connected, self.closing = {}, False
         self.tray, self.quitting = None, False
         self.issues, self.started = [], time.monotonic()
@@ -126,6 +126,7 @@ class MainWindow(QMainWindow):
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
             # They may have been making folders in Explorer.
             QTimer.singleShot(0, self, self.folders.look_again)
+            QTimer.singleShot(0, self, self.restore.look_again)
 
     def look_for_drives(self):
         connected, clashes = self.engine.connected()
