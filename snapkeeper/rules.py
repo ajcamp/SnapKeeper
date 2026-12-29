@@ -36,6 +36,10 @@ class Rules:
                 return UNDECIDED
             path = parent
 
+    def all(self):
+        """{path: state}"""
+        return dict(self._rules.values())
+
     def own(self, path):
         """The rule set on exactly this path, or None."""
         hit = self._rules.get(key(path))

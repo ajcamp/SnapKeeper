@@ -31,9 +31,16 @@ it. Once a week it reads back a tenth of each drive's backups and test-restores 
 files. **List what isn't backed up** on the Folders tab writes names, sizes and dates to
 `data\review`, to look through for anything important.
 
-On the **Restore** tab, choose a backup on the right. The middle shows its files and folders
-as they were then, and the left shows the PC as it is now; opening a folder in one opens it
-in the other. What has been changed or deleted since is marked. Searching lists only the backups that have a match.
+The **Restore** tab runs from older to newer, left to right: the list of backups, the files
+in the one you choose, and the PC as it is now. The last two are lined up side by side, with
+blanks where one has nothing. The colours say what has happened on the PC since that backup:
+green (+) added, yellow (~) modified, red (−) deleted. Searching lists only the backups that
+have a match.
+
+Restoring never deletes files that aren't in the backup. If you restore to the original
+place, it first lists what would be replaced, and copies the current versions to
+`SnapKeeper Restored\Replaced <date and time>` in your user folder. Those copies are yours
+to delete.
 
 ## Restoring without SnapKeeper
 

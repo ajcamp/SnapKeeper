@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from . import drives
+from . import drives, replace
 from .db import Database
 from .drives import DriveError
 from .paths import (escape_pattern, escape_pattern_file, from_restic, is_within,
@@ -54,6 +54,7 @@ class Outcome:
     problems: list = field(default_factory=list)    # [(item, message)]
     snapshot_id: str = None
     kept: int = 0           # restored, but with the permissions already there
+    saved: str = None       # the folder with what a restore replaced
 
 
 def _now():
@@ -553,9 +554,13 @@ class Engine:
         return self.db.one("SELECT max(finished) FROM runs WHERE kind='backup' AND status='ok' "
                            "AND drive_id=?", drive_id)[0]
 
-    def files_in(self, snapshot_id, path):
-        """The files at or below path in a snapshot."""
+    def files_in(self, snapshot_id, path=None):
+        """The files at or below path in a snapshot, or all of them."""
         snap = self._snapshot(snapshot_id)
+        if path is None:
+            return [CatalogFile(*r) for r in self.db.all(
+                "SELECT path,size,mtime FROM versions WHERE drive_id=? AND ? BETWEEN first AND last",
+                snap["drive_id"], snap["seq"])]
         low, high = _under(path)
         rows = self.db.all(
             "SELECT path,size,mtime FROM versions WHERE drive_id=? AND ? BETWEEN first AND last "
@@ -565,39 +570,96 @@ class Engine:
 
     # ---- restore -----------------------------------------------------------
 
-    def restore(self, snapshot_id, paths, target=None, overwrite=False,
+    def _restore_jobs(self, snapshot_id, paths, target=None):
+        """[(path, parent, name, folder to restore into, its files)]"""
+        paths = list(dict.fromkeys(map(norm, paths)))
+        paths = [p for p in paths       # drop anything inside another choice
+                 if not any(key(p) != key(q) and is_within(p, q) for q in paths)]
+        called = [ntpath.basename(p).lower() for p in paths]
+        jobs = []
+        for path in paths:
+            if ntpath.dirname(path) == path:
+                raise EngineError(f"Choose folders inside {path}, not the whole drive.")
+            expected = self.files_in(snapshot_id, path)
+            if not expected:
+                raise EngineError(f"{path} isn't in that snapshot, or has no files in it.")
+            path = expected[0].path[:len(path)]     # as spelled in the backup
+            parent, name = ntpath.split(path)
+            into = norm(target) if target else parent
+            if target and called.count(name.lower()) > 1:
+                # Same name from different folders: keep them apart.
+                into = ntpath.join(into, parent.replace(":", "", 1))
+            jobs.append((path, parent, name, into, expected))
+        if not jobs:
+            raise EngineError("Nothing was chosen to restore.")
+        return jobs
+
+    def plan_restore(self, snapshot_id, paths, cancel=None):
+        """Work out what restoring to the original place would replace: a
+        replace.Plan. Changes nothing. restic compares the contents, so this
+        doesn't depend on dates."""
+        with self._exclusive():
+            row = self.drive(self._snapshot(snapshot_id)["drive_id"])
+            root = self._locate(row)
+            return self._plan(self._repo(root, row["repo_id"]), snapshot_id,
+                              self._restore_jobs(snapshot_id, paths), self._stop_check(root, cancel))
+
+    def _plan(self, restic, snapshot_id, jobs, stop_check):
+        plan = replace.Plan()
+        for path, parent, name, into, expected in jobs:
+            files = {key(f.path): f for f in expected}
+
+            def look(msg):
+                if msg.get("message_type") != "verbose_status" or not msg.get("item"):
+                    return
+                dest = ntpath.join(into, msg["item"].lstrip("\\"))
+                now = plan.stamps[dest] = replace.stamp(dest)
+                # A folder is only ever added to. Anything else is in the way.
+                if now and now.kind != replace.FOLDER and msg["action"] != "unchanged":
+                    plan.replaced.append(self._replaced(dest, now, files.get(key(dest))))
+            problems = restic.run(
+                "restore", f"{snapshot_id}:{to_restic(parent)}", "--target", into,
+                "--include", "/" + escape_pattern(name), "--overwrite", "always",
+                "--dry-run", "-vv", on_message=look, stop_check=stop_check).errors
+            if problems:
+                raise EngineError(f"Couldn't work out what would be replaced: {problems[0][1]}")
+            missed = [p for p in files if p not in {key(d) for d in plan.stamps}]
+            if missed:      # never go ahead on half a list
+                raise EngineError(f"Couldn't work out what would be replaced: {missed[0]}")
+        return plan
+
+    def _replaced(self, path, now, old):
+        mtime = now.mtime_ns / 1e9
+        newer = unsaved = False
+        if now.kind == replace.FILE:
+            newer = bool(old) and mtime > datetime.fromisoformat(old.mtime).timestamp() + 1
+
+            def same(v):
+                return v["size"] == now.size and abs(
+                    datetime.fromisoformat(v["mtime"]).timestamp() - mtime) < 2
+            # The contents differ from old, even if the size and date don't.
+            unsaved = not any(same(v) for v in self.versions(path)) or bool(old) and same(old._asdict())
+        return replace.Replaced(path, now.kind, now.size, mtime, old and old.size,
+                                old and old.mtime, newer, unsaved)
+
+    def restore(self, snapshot_id, paths, target=None, save_to=None, plan=None,
                 progress=None, cancel=None):
         """Restore files or folders into target, or to where they came from if
-        target is None. Refuses to touch anything that already exists unless
-        overwrite is set. Every file is checked afterwards."""
+        target is None. Refuses to touch anything that already exists, unless
+        save_to is given: a folder to copy it to before it is replaced. plan is
+        what plan_restore() said, if it was asked. Every file is checked
+        afterwards."""
         snap = self._snapshot(snapshot_id)
         with self._exclusive(), self._run("restore", snap["drive_id"]) as out:
             out.snapshot_id = snapshot_id
             row = self.drive(snap["drive_id"])
-            paths = list(dict.fromkeys(map(norm, paths)))
-            paths = [p for p in paths       # drop anything inside another choice
-                     if not any(key(p) != key(q) and is_within(p, q) for q in paths)]
-            called = [ntpath.basename(p).lower() for p in paths]
-            jobs, need = [], 0
-            for path in paths:
-                if ntpath.dirname(path) == path:
-                    raise EngineError(f"Choose folders inside {path}, not the whole drive.")
-                expected = self.files_in(snapshot_id, path)
-                if not expected:
-                    raise EngineError(f"{path} isn't in that snapshot, or has no files in it.")
-                path = expected[0].path[:len(path)]     # as spelled in the backup
-                parent, name = ntpath.split(path)
-                into = norm(target) if target else parent
-                if target and called.count(name.lower()) > 1:
-                    # Same name from different folders: keep them apart.
-                    into = ntpath.join(into, parent.replace(":", "", 1))
+            jobs = self._restore_jobs(snapshot_id, paths, target)
+            overwrite = save_to is not None
+            for path, parent, name, into, expected in jobs:
                 dest = ntpath.join(into, name)
                 if not overwrite and os.path.lexists(_long(dest)):
                     raise EngineError(f"{dest} already exists.")
-                jobs.append((path, parent, name, into, expected))
-                need += sum(f.size for f in expected)
-            if not jobs:
-                raise EngineError("Nothing was chosen to restore.")
+            need = sum(f.size for job in jobs for f in job[4])
             place = jobs[0][3]
             while not os.path.exists(place) and ntpath.dirname(place) != place:
                 place = ntpath.dirname(place)
@@ -610,6 +672,10 @@ class Engine:
             def stop_check():
                 return CANCELLED if cancel is not None and cancel.is_set() else None
 
+            if overwrite:
+                plan = plan or self._plan(restic, snapshot_id, jobs, stop_check)
+                if self._save_first(plan, norm(save_to), place, need, stop_check):
+                    out.saved = norm(save_to)
             count = done = 0
 
             def overall(msg):       # restic reports on one item at a time
@@ -632,6 +698,33 @@ class Engine:
                 out.status = PARTIAL
                 out.message += f", {len(out.problems)} problem(s)"
         return out
+
+    @staticmethod
+    def _save_first(plan, folder, place, need, stop_check):
+        """Copy everything that is about to be replaced into folder. True if
+        there was anything. If any of it can't be copied, nothing is replaced."""
+        try:
+            items = replace.to_save(plan)
+            if not items:
+                return False
+            size = sum(now.size for _, now in items)
+            os.makedirs(_long(folder), exist_ok=True)
+            free = shutil.disk_usage(folder).free
+            if ntpath.splitdrive(folder)[0].lower() == ntpath.splitdrive(place)[0].lower():
+                free -= need
+            if size > free:
+                raise EngineError(f"Nothing was replaced: there isn't room in {folder} to save "
+                                  f"the {size / GB:.1f} GB that would be replaced.")
+        except OSError as exc:
+            raise EngineError(f"Nothing was replaced: couldn't save what's there now: {exc}") from exc
+        for path, _ in items:
+            if stop_check():
+                raise Stopped(stop_check())
+            try:
+                replace.save(path, folder)
+            except OSError as exc:
+                raise EngineError(f"Nothing was replaced: couldn't save {path} first: {exc}") from exc
+        return True
 
     def _restore_one(self, restic, snapshot_id, parent, name, into, expected,
                      overwrite, progress=None, stop_check=None):
@@ -957,6 +1050,8 @@ class Engine:
             out.status, out.message = FAILED, f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            if out.saved:
+                out.message += f". What was there before is saved in {out.saved}"
             with self.db.transaction() as con:
                 con.execute("UPDATE runs SET finished=?, status=?, message=?, snapshot_id=? WHERE id=?",
                             (_now(), out.status, out.message, out.snapshot_id, out.run_id))

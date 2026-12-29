@@ -12,6 +12,7 @@ from snapkeeper import firstrun
 from snapkeeper.paths import key
 from snapkeeper.ui.drives import NewDrive
 from snapkeeper.ui.folders import BoxDelegate
+from snapkeeper.ui.replace import ReplaceDialog
 from snapkeeper.ui.window import MainWindow
 
 
@@ -121,12 +122,20 @@ def test_restore_in_place_asks_first(bench, window, monkeypatch):
     w.restore.refresh()
     w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
     w.restore.to_original.setChecked(True)
-    answers = [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes]
-    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: answers.pop(0))
-    w.restore.go.click()
-    assert not w.jobs.busy and a.read_text() == "newer"
+    answers, notes = [False, True], []
+
+    def answer(dialog):
+        row = dialog.tree.topLevelItem(0)
+        notes.append((dialog.tree.topLevelItemCount(), row.text(0), row.text(3)))
+        return ReplaceDialog.DialogCode(answers.pop(0))
+    monkeypatch.setattr(ReplaceDialog, "exec", answer)
+    run(w, w.restore.go)
+    assert a.read_text() == "newer" and len(answers) == 1
     run(w, w.restore.go)
     assert a.read_text() == "one" and not answers
+    assert notes == [(1, str(a), "Yours is newer, and in no backup")] * 2
+    saved, = (bench.tmp / "home/SnapKeeper Restored").rglob("a.txt")
+    assert saved.read_text() == "newer" and "Replaced " in str(saved)
 
 
 def test_choosing_folders_for_a_small_drive(bench, window):
@@ -475,7 +484,8 @@ def test_restore_shows_each_backup_as_it_was(bench, window):
 
     def names(path):
         top = row(path)
-        return [(top.child(i).text(0), top.child(i).text(1)) for i in range(top.childCount())]
+        rows = [top.child(i) for i in range(top.childCount())]
+        return [(r.text(0), r.text(1)) for r in rows if r.path]     # without the blanks
     for folder in [*reversed((src / "docs").parents), src / "docs", src / "docs/sub"]:
         row(folder).setExpanded(True)
     assert names(src / "docs") == [("sub", ""), ("new.txt", "3 bytes")]
@@ -506,74 +516,137 @@ def test_restore_shows_each_backup_as_it_was(bench, window):
     assert "whole drive" in tab.note.text() and not tab.go.isEnabled()
 
 
-def test_restore_compares_with_the_pc_now(bench, window):
+def test_restore_compares_with_the_pc_now(bench, window, monkeypatch):
     w, src, tab = window, bench.src, window.restore
-    bench.include("docs", "photos")
-    bench.write("docs/same.txt", "same")
+    bench.include("docs", "photos", "both")
+    for rel in ("docs/same.txt", "docs/zed/z.txt", "both/x.txt", "both/calm/y.txt"):
+        bench.write(rel, rel)
+    bench.write("other/o.txt", "never included")
     drive, _ = bench.new_drive()
     bench.backup(drive)
     w.refresh()
     w.tabs.setCurrentWidget(tab)
-    w.app.processEvents()
 
-    def names(rows, path):
-        top = rows[key(path)]
-        return [top.child(i).text(0) for i in range(top.childCount())]
+    def settle():
+        w.app.processEvents()
+        wait(w, lambda: "Comparing" not in tab.legend.text())
 
-    def since(rel):
-        return tab.rows[key(src / rel)].text(3)
-    docs = key(src / "docs")
-    for folder in [*reversed((src / "docs").parents), src / "docs"]:
-        tab.now_rows[key(folder)].setExpanded(True)     # opened on the left...
-    assert tab.rows[docs].isExpanded()                  # ...so open in the backup too
-    assert names(tab.rows, docs) == names(tab.now_rows, docs) == ["sub", "a.txt", "same.txt"]
-    assert not since("docs/a.txt") and not since("docs/same.txt")
-    tab.rows[docs].setExpanded(False)
-    assert not tab.now_rows[docs].isExpanded()
-    tab.rows[docs].setExpanded(True)
-    assert tab.now_rows[docs].isExpanded()
+    def pair(rel):
+        return next(p for p in tab.pairs if key(p.path) == key(src / rel))
 
-    # Changes on the PC show up when they come back to the window.
-    same = tab.rows[docs]
+    def lines(rel):
+        """(on the PC, in the backup, colour) for each line in a folder."""
+        p = pair(rel)
+        assert p.now.childCount() == p.then.childCount()
+        out = []
+        for i in range(p.now.childCount()):
+            now, then = p.now.child(i), p.then.child(i)
+            assert now.pair is then.pair
+            status = tab._status(now.pair)
+            for row in (now, then):       # blanks stay blank
+                assert (row.background(0).color().alpha() == 45) == (
+                    bool(row.text(0)) and status in ("added", "modified", "deleted"))
+                assert row.icon(0).isNull() != bool(row.text(0))
+            out.append((now.text(0), then.text(0), status))
+        return out
+    split = tab.tree.parentWidget()         # older to newer, left to right
+    assert [split.widget(n) for n in range(3)] == [tab.dates, tab.tree, tab.now]
+    settle()
+    for folder in reversed((src / "docs").parents):
+        next(p for p in tab.pairs if key(p.path) == key(folder)).now.setExpanded(True)
+    assert pair("").then.isExpanded()
+    assert lines("") == [("both", "both", None), ("docs", "docs", None),
+                         ("other", "", "apart"), ("photos", "photos", None)]
+    pair("docs").then.setExpanded(True)
+    assert pair("docs").now.isExpanded()
+    pair("docs").then.setExpanded(False)
+    assert not pair("docs").now.isExpanded()
+    pair("docs").now.setExpanded(True)
+    assert {s for *_, s in lines("docs")} == {None}
+
     # Other programs use the Temp folder above, so only watch our own.
+    before = pair("docs")
     tab.on_pc = {f: seen for f, seen in tab.on_pc.items() if key(f).startswith(key(src))}
-    assert tab.on_pc
     tab.look_again()
-    assert tab.rows[docs] is same                       # nothing new: left alone
+    assert pair("docs") is before                       # nothing new: now alone
     bench.write("docs/a.txt", "rather longer")
     bench.write("docs/new.txt", "new")
+    bench.write("fresh/deep/f.txt", "f")
+    bench.include("fresh")
+    (src / "docs/zed/z.txt").unlink()
+    (src / "docs/zed").rmdir()
     (src / "photos/p.jpg").unlink()
     (src / "photos").rmdir()
     tab.look_again()
-    assert since("docs/a.txt") == "Changed" and since("photos") == "Deleted"
-    assert not since("docs/same.txt") and not since("docs")
-    assert names(tab.now_rows, docs) == ["sub", "a.txt", "new.txt", "same.txt"]
-    assert "Not in this backup" in tab.now_rows[docs + "\\new.txt"].toolTip(0)
-    assert "Not in" not in tab.now_rows[docs + "\\a.txt"].toolTip(0)
+    settle()
+    assert lines("docs") == [("sub", "sub", None), ("", "zed", "deleted"), ("a.txt", "a.txt", "modified"),
+                             ("new.txt", "", "added"), ("same.txt", "same.txt", None)]
+    assert lines("") == [("both", "both", None), ("docs", "docs", "modified"),
+                         ("fresh", "", "added"), ("other", "", "apart"), ("", "photos", "deleted")]
+    # A folder that's on one side opens on both.
+    pair("fresh").now.setExpanded(True)
+    assert lines("fresh") == [("deep", "", "added")] and pair("fresh").then.isExpanded()
+    pair("photos").then.setExpanded(True)
+    assert lines("photos") == [("", "p.jpg", "deleted")] and pair("photos").now.isExpanded()
+    # A change deep down colours the folders above it, though nothing on show changed.
+    bench.write("both/calm/y.txt", "stirred")
+    monkeypatch.setattr("snapkeeper.ui.restore.RECHECK", -1)
+    tab.look_again()
+    settle()
+    assert lines("")[0] == ("both", "both", "modified")
 
-    # Click on the left to choose it in the backup, and the other way round.
-    tab.now.setCurrentItem(tab.now_rows[docs + "\\a.txt"])
-    assert [key(p) for p in tab.chosen()] == [docs + "\\a.txt"] and tab.go.isEnabled()
-    tab.now.setCurrentItem(tab.now_rows[docs + "\\new.txt"])
+    # Clicking on either side chooses both; what isn't in the backup can't be restored.
+    tab.now.setCurrentItem(pair("docs/a.txt").now)
+    assert [key(p) for p in tab.chosen()] == [key(src / "docs/a.txt")] and tab.go.isEnabled()
+    tab.now.setCurrentItem(pair("docs/new.txt").now)
     assert not tab.chosen() and "isn't in this backup" in tab.note.text()
     assert not tab.go.isEnabled()
-    tab.rows[docs + "\\same.txt"].setSelected(True)
-    assert [key(i.path) for i in tab.now.selectedItems()] == [docs + "\\same.txt"]
+    tab.tree.setCurrentItem(pair("docs/same.txt").then)
+    assert tab.now.selectedItems() == [pair("docs/same.txt").now]
+    tab.tree.setCurrentItem(pair("photos").then)
+    assert not tab.now.selectedItems()
 
     # Restoring something deleted puts it back, and clears the mark.
-    tab.tree.clearSelection()
-    tab.rows[key(src / "photos")].setSelected(True)
-    assert not tab.now.selectedItems()
     tab.to_original.setChecked(True)
     run(w, tab.go)
-    assert (src / "photos/p.jpg").exists() and not since("photos")
+    settle()
+    assert (src / "photos/p.jpg").exists() and lines("photos") == [("p.jpg", "p.jpg", None)]
+    assert lines("")[-1] == ("photos", "photos", None)
 
-    # A search hit is pointed out on the left, wherever it is.
-    tab.now_rows[docs].setExpanded(False)
-    tab.search.setText("b.txt")
+    # Search hits line up too.
+    tab.search.setText("z.txt")
     tab.refresh()
-    tab.tree.topLevelItem(0).setSelected(True)
-    assert [key(i.path) for i in tab.now.selectedItems()] == [docs + "\\sub\\b.txt"]
-    tab.search.clear()
-    tab.refresh()
-    assert tab.rows[docs + "\\sub"].isExpanded() and len(tab.chosen()) == 1
+    settle()
+    hit, = [p for p in tab.pairs if not p.folder]
+    assert not hit.now.text(0) and hit.then.path.endswith("z.txt") and tab._status(hit) == "deleted"
+
+
+def test_differing(bench):
+    from snapkeeper.compare import differing, look
+    e, src = bench.engine, bench.src
+    bench.write("docs/skip/no.txt", "no")
+    bench.write("docs/skip/keep/yes.txt", "yes")
+    bench.include("docs", "photos", "docs/skip/keep")
+    e.set_rule(src / "docs/skip", "exclude")
+    drive, _ = bench.new_drive()
+    files = e.files_in(bench.backup(drive))
+    assert len(files) == 4
+
+    def found():
+        base = key(src)
+        got = differing(files, e.rules(), look)
+        return {p[len(base):] for p in got if p.startswith(base)}
+    assert found() == set()
+    bench.write("docs/skip/more.txt", "excluded, so no difference")
+    bench.write("loose/l.txt", "undecided, so no difference")
+    (src / "docs/empty").mkdir()
+    assert found() == set()
+    bench.write("docs/skip/keep/yes.txt", "changed")
+    assert found() == {"", "\\docs", "\\docs\\skip", "\\docs\\skip\\keep"}
+    (src / "docs/skip/keep/yes.txt").unlink()
+    (src / "docs/skip/keep").rmdir()
+    assert found() == {"", "\\docs", "\\docs\\skip"}
+    e.set_rule(src / "photos", "exclude")       # still compared: it's in the backup
+    (src / "photos/p.jpg").unlink()
+    assert "\\photos" in found()
+    assert differing(files, e.rules(), look, lambda: True) is None

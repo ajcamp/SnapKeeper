@@ -290,7 +290,7 @@ class MainWindow(QMainWindow):
         if out.status == OK:
             self.status.setText(f"Restored. {out.message}.")
             self.offer_to_open(out.place, out.message)
-        elif out.status != CANCELLED:
+        elif out.status != CANCELLED or out.saved:
             self.tabs.setCurrentWidget(self.history)
             self.status.setText(f"<b style='color:{RED}'>Restore: {out.message}</b>")
 
@@ -378,6 +378,7 @@ class MainWindow(QMainWindow):
         self.poll.stop()
         self.minute.stop()
         self.sizes.close()
+        self.restore.close_down()
         event.accept()
         if self.tray:
             self.tray.icon.hide()
