@@ -95,9 +95,9 @@ def test_triage_to_backup_to_restore(bench, window):
     w.tabs.setCurrentWidget(w.restore)
     w.restore.search.setText("a.txt")
     w.restore.refresh()
-    w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
     assert w.restore.dates.topLevelItemCount() == 2
     w.restore.dates.setCurrentItem(w.restore.dates.topLevelItem(1))
+    w.restore.tree.setCurrentItem(w.restore.tree.topLevelItem(0))
     run(w, w.restore.go)
     restored = list((bench.tmp / "home").rglob("a.txt"))
     assert [p.read_text() for p in restored] == ["one"]
@@ -180,20 +180,25 @@ def test_measure_and_browse(bench):
     e.set_rule(bench.src / "docs/skip", "exclude")
     assert e.rules().measure(bench.src / "docs") == 3 + 3 + 4
     drive, _ = bench.new_drive()
-    bench.backup(drive)
+    first = bench.backup(drive)
     bench.write("docs/sub/b.txt", "changed!")
+    bench.write("docs/new.txt", "new")
+    (bench.src / "docs/a.txt").unlink()
     second = bench.backup(drive)
     docs = str(bench.src / "docs")
-    assert e.children(docs) == [(docs + "\\skip", True), (docs + "\\sub", True),
-                                (docs + "\\a.txt", False)]
-    assert e.children() == [("C:\\", True)]
+    folders = [(docs + "\\skip", True, None), (docs + "\\sub", True, None)]
+    assert [c[:3] for c in e.children(first, docs)] == folders + [(docs + "\\a.txt", False, 3)]
+    assert [c[:3] for c in e.children(second, docs)] == folders + [(docs + "\\new.txt", False, 3)]
+    assert [c[2] for s in (first, second) for c in e.children(s, docs + "\\sub")] == [3, 8]
+    assert e.children(first) == [("C:\\", True, None, None)]
     sub, skip = e.folder_stats(docs + "\\sub"), e.folder_stats(docs + "\\skip")
     assert sub["bytes"] == 8 and 0 < sub["added"] < sub["stored"]
     assert skip["added"] == 0 < skip["stored"]
     assert e.folder_stats(docs)["stored"] == sum(
         r["added"] for s in e.snapshots() for r in e.folder_sizes(s["id"]))
-    assert len(e.dates(docs)) == 2 and len(e.dates(docs + "\\a.txt")) == 1
-    assert e.dates(docs)[0]["snapshot_id"] == second
+    assert e.snapshots_with("docs") == {first, second} and e.snapshots_with("A.TXT") == {first}
+    assert e.snapshots_with("new.t") == {second} and not e.snapshots_with("a%t")
+    assert not e.search("a.txt", second) and e.search("a.txt", first)[0].size == 3
 
 
 def test_first_run_rules(bench, tmp_path):
@@ -278,11 +283,11 @@ def test_remove_a_drive(bench, window, monkeypatch):
     assert w.drives.list.count() == 1
     w.drives.remove.click()
     assert w.drives.list.count() == 0 and not w.drives.remove.isEnabled()
-    assert not e.snapshots() and not e.search("a.txt")
+    assert not e.snapshots() and not e.snapshots_with("a.txt")
     assert not e.db.one("SELECT 1 FROM versions") and w.target.count() == 1
     w.drives.set_up(root, "", True)         # the backups are still on it
     wait(w, lambda: not w.jobs.busy)
-    assert [s["id"] for s in e.snapshots()] == [snap] and e.search("a.txt")
+    assert [s["id"] for s in e.snapshots()] == [snap] and e.snapshots_with("a.txt") == {snap}
     # A wiped drive can be removed while it is "missing", and its name reused.
     bench.volumes.plugged.clear()
     e.forget_drive(drive)
@@ -316,7 +321,11 @@ def test_restore_several_at_once(bench, window):
     got = sorted(p.read_text() for p in (bench.tmp / "home").rglob("*.txt"))
     assert got == ["bee", "one", "other a"] and w.history.list.topLevelItem(0).text(3) == "OK"
     select("t", "docs\\a.txt", "docs\\late.txt")
-    assert tab.dates.topLevelItemCount() == 1       # only the second backup has both
+    assert len(tab.chosen()) == 2 and tab.dates.topLevelItemCount() == 2
+    tab.dates.setCurrentItem(tab.dates.topLevelItem(1))     # late.txt wasn't there yet
+    assert len(tab.chosen()) == 1 and "1 item you chose isn't in this backup" in tab.note.text()
+    tab.dates.setCurrentItem(tab.dates.topLevelItem(0))
+    assert len(tab.chosen()) == 2 and "you chose" not in tab.note.text()
     late.unlink()
     (src / "docs/a.txt").unlink()
     tab.to_original.setChecked(True)
@@ -447,3 +456,51 @@ def test_new_folders_show_up(bench, window, monkeypatch):
     QTest.keyClick(w, Qt.Key.Key_F5)
     w.app.processEvents()
     assert key(src / "Renamed") not in tab.items
+
+
+def test_restore_shows_each_backup_as_it_was(bench, window):
+    w, src, tab = window, bench.src, window.restore
+    assert "no backups yet" in tab.note.text()
+    bench.include("docs")
+    drive, _ = bench.new_drive()
+    bench.backup(drive)
+    bench.write("docs/new.txt", "new")
+    bench.write("docs/sub/b.txt", "longer now")
+    (src / "docs/a.txt").unlink()
+    bench.backup(drive)
+    w.refresh()
+
+    def row(path):
+        return next((r for r in tab._rows() if r.path and key(r.path) == key(path)), None)
+
+    def names(path):
+        top = row(path)
+        return [(top.child(i).text(0), top.child(i).text(1)) for i in range(top.childCount())]
+    for folder in [*reversed((src / "docs").parents), src / "docs", src / "docs/sub"]:
+        row(folder).setExpanded(True)
+    assert names(src / "docs") == [("sub", ""), ("new.txt", "3 bytes")]
+    assert names(src / "docs/sub") == [("b.txt", "10 bytes")]
+    newest, oldest = (tab.dates.topLevelItem(i) for i in range(2))
+    tab.dates.setCurrentItem(oldest)            # the same folders are open, as they were then
+    assert row(src / "docs/sub").isExpanded()
+    assert names(src / "docs") == [("sub", ""), ("a.txt", "3 bytes")]
+    assert names(src / "docs/sub") == [("b.txt", "3 bytes")] and row(src / "docs/a.txt").text(2)
+    row(src / "docs/sub/b.txt").setSelected(True)
+    row(src / "docs/sub").setExpanded(False)
+    w.refresh()                                 # still on the older one, still chosen
+    assert tab.dates.currentItem() is tab.dates.topLevelItem(1)
+    assert [key(p) for p in tab.chosen()] == [key(src / "docs/sub/b.txt")]
+    run(w, tab.go)
+    assert [p.read_text() for p in (bench.tmp / "home").rglob("b.txt")] == ["bee"]
+    # A search lists only the backups that have a match.
+    tab.search.setText("a.txt")
+    tab.refresh()
+    assert tab.dates.topLevelItemCount() == 1 and tab.tree.topLevelItemCount() == 1
+    tab.search.setText("nowhere")
+    tab.refresh()
+    assert not tab.tree.topLevelItemCount() and "No backup has" in tab.note.text()
+    tab.search.clear()
+    tab.refresh()
+    assert tab.dates.topLevelItemCount() == 2 and row(src / "docs/new.txt")
+    row("C:\\").setSelected(True)
+    assert "whole drive" in tab.note.text() and not tab.go.isEnabled()

@@ -1,17 +1,17 @@
-"""Restore tab: pick a file or folder, then a date."""
+"""Restore tab: pick a backup, then files or folders in it."""
 import ntpath
 import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import QSignalBlocker, QTimer, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFileIconProvider, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QRadioButton, QSplitter, QTreeWidget, QVBoxLayout, QWidget)
 
 from ..firstrun import RESTORED
 from ..paths import is_within
-from .common import RED, Row, date_text, size_text
+from .common import RED, Row, date_text
 
 LIMIT = 500
 
@@ -23,36 +23,48 @@ class RestoreTab(QWidget):
         super().__init__()
         self.engine, self.jobs = engine, jobs
         self.connected = {}
+        self.wanted = set()         # what the user chose, even if this backup lacks it
+        self.opened = {}            # is it a search?: folders left open
+        self.text = ""              # the search being shown
         icons = QFileIconProvider()
         self.folder_icon = icons.icon(QFileIconProvider.IconType.Folder)
         self.file_icon = icons.icon(QFileIconProvider.IconType.File)
 
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Search every backup by file or folder name, or browse below")
+        self.search.setPlaceholderText("Search every backup by file or folder name, or choose a backup below")
         self.search.setClearButtonEnabled(True)
         self.timer = QTimer(self, singleShot=True, interval=300)
         self.timer.timeout.connect(self.refresh)
         self.search.textChanged.connect(lambda: self.timer.start())
 
-        self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["1. What to restore (Ctrl+click or Shift+click for several)"])
-        self.tree.setUniformRowHeights(True)
-        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.tree.itemExpanded.connect(self._fill)
-        self.tree.itemSelectionChanged.connect(self._picked)
         self.dates = QTreeWidget()
-        self.dates.setHeaderLabels(["2. From when", "Drive", "Size"])
+        self.dates.setHeaderLabels(["1. Backup", "Drive", "Size"])
         self.dates.setRootIsDecorated(False)
+        self.dates.setUniformRowHeights(True)
+        self.dates.setAlternatingRowColors(True)
         self.dates.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.dates.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.dates.header().setStretchLastSection(False)
-        self.dates.setColumnWidth(1, 170)
-        self.dates.setColumnWidth(2, 90)
-        self.dates.currentItemChanged.connect(self._update)
+        self.dates.setColumnWidth(1, 225)
+        self.dates.setColumnWidth(2, 80)
+        self.dates.currentItemChanged.connect(self._show)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["2. What to restore from it", "Size", "Modified"])
+        self.tree.headerItem().setToolTip(0, "Ctrl+click or Shift+click to choose several")
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.setColumnWidth(1, 80)
+        self.tree.setColumnWidth(2, 170)
+        self.tree.itemExpanded.connect(self._open)
+        self.tree.itemCollapsed.connect(self._close)
+        self.tree.itemSelectionChanged.connect(self._picked)
         split = QSplitter()
-        split.addWidget(self.tree)
         split.addWidget(self.dates)
-        split.setSizes([500, 450])
+        split.addWidget(self.tree)
+        split.setSizes([480, 520])
 
         self.to_folder = QRadioButton("3. Into a new folder inside")
         self.to_folder.setChecked(True)
@@ -84,11 +96,19 @@ class RestoreTab(QWidget):
     def set_connected(self, connected, force=False):
         if force or connected != self.connected:
             self.connected = connected
-            self._picked()
+            for i in range(self.dates.topLevelItemCount()):
+                self._name_drive(self.dates.topLevelItem(i))
+            self._update()
+
+    def backup(self):
+        """The chosen backup's catalog row, or None."""
+        row = self.dates.currentItem()
+        return row.data(0, Row.PATH) if row else None
 
     def chosen(self):
         """The selected paths, leaving out any inside another selected one."""
-        paths = [i.path for i in self.tree.selectedItems() if i.path]
+        # A search can list a file twice: by itself, and in a folder that matched.
+        paths = list(dict.fromkeys(i.path for i in self.tree.selectedItems() if i.path))
         return [p for p in paths if not any(p != q and is_within(p, q) for q in paths)]
 
     def _rows(self, parent=None):
@@ -98,96 +118,137 @@ class RestoreTab(QWidget):
             yield from self._rows(parent.child(i))
 
     def refresh(self):
-        """Read the catalog again, keeping open folders and the selection."""
-        opened = {r.path for r in self._rows() if r.isExpanded()}
-        selected = {i.path for i in self.tree.selectedItems()}
-        chosen = self.dates.currentItem()
-        chosen = chosen.data(0, Row.PATH)["snapshot_id"] if chosen else None
+        """Read the catalog again, keeping the chosen backup, open folders and
+        the selection."""
+        text = self.search.text().strip()
+        if text != self.text:
+            self.text = text
+            self.opened.pop(True, None)
+            self.wanted = {p.lower() for p in self.chosen()}
+        old = self.backup()
+        # Someone who hasn't chosen anything yet moves on to a newer backup.
+        if old and not self.wanted and self.dates.currentItem() is self.dates.topLevelItem(0):
+            old = None
+        found = self.engine.snapshots_with(text) if text else None
+        blocked = QSignalBlocker(self.dates)
+        self.dates.clear()
+        for r in self.engine.snapshots():
+            if r["seq"] is None or (found is not None and r["id"] not in found):
+                continue
+            row = Row(self.dates, [date_text(r["time"])])
+            row.setData(0, Row.PATH, dict(r))
+            row.number(2, r["bytes"])
+            self._name_drive(row)
+            if self.dates.topLevelItemCount() == 1 or (old and r["id"] == old["id"]):
+                self.dates.setCurrentItem(row)
+        blocked.unblock()
+        self._show()
+
+    def _name_drive(self, row):
+        r = row.data(0, Row.PATH)
+        row.setText(1, r["drive_name"] + ("" if r["drive_id"] in self.connected
+                                          else " (not connected)"))
+
+    def _show(self, *_):
+        """Show what the chosen backup holds, as it was then."""
         scroll = self.tree.verticalScrollBar().value()
-        self.tree.blockSignals(True)
-        self._list()
+        blocked = QSignalBlocker(self.tree)
+        self.tree.clear()
+        if self.backup():
+            self._list()
+        opened = self.opened.get(bool(self.text), ())
         for row in self._rows():        # rows added by _fill are visited too
-            if row.path in opened:
+            if not row.path:
+                continue
+            path = row.path.lower()
+            if path in opened or not self.text and any(
+                    p != path and is_within(p, path) for p in self.wanted):
                 self._fill(row)
+            if path in opened:
                 row.setExpanded(True)
-            if row.path and row.path in selected:
+            if path in self.wanted:
                 row.setSelected(True)
-        self.tree.blockSignals(False)
+        blocked.unblock()
         self.tree.verticalScrollBar().setValue(scroll)
-        self._picked(keep=chosen)
+        self._update()
 
     def _list(self):
-        self.tree.clear()
-        text = self.search.text().strip()
-        if text:
-            hits = self.engine.search(text, LIMIT)
+        snapshot = self.backup()["id"]
+        if self.text:
+            hits = self.engine.search(self.text, snapshot, LIMIT)
             seen = set()
-            for path in hits:
+            for f in hits:
                 # Offer matching folders on the way down, as well as the file.
-                parts = path.split("\\")
+                parts = f.path.split("\\")
                 for i in range(1, len(parts)):
-                    folder = "\\".join(parts[:i + 1])
-                    if text.lower() in parts[i].lower() and folder.lower() not in seen:
-                        seen.add(folder.lower())
-                        self._row(self.tree, folder, i < len(parts) - 1, folder)
+                    path = "\\".join(parts[:i + 1])
+                    if self.text.lower() in parts[i].lower() and path.lower() not in seen:
+                        seen.add(path.lower())
+                        if i < len(parts) - 1:
+                            self._row(self.tree, path, True, path)
+                        else:
+                            self._row(self.tree, path, False, path, f.size, f.mtime)
             if len(hits) == LIMIT:
                 Row(self.tree, [f"Only the first {LIMIT} matching files are shown"]).setDisabled(True)
         else:
-            top = self.engine.children()
-            for path, folder in top:
-                self._row(self.tree, path, folder, path)
+            top = self.engine.children(snapshot)
+            for path, folder, size, mtime in top:
+                self._row(self.tree, path, folder, path, size, mtime)
             if len(top) == 1:
                 self._fill(self.tree.topLevelItem(0))
                 self.tree.topLevelItem(0).setExpanded(True)
 
-    def _row(self, parent, path, folder, label):
+    def _row(self, parent, path, folder, label, size=None, mtime=None):
         item = Row(parent, [label])
         item.setData(0, Row.PATH, path)
+        item.setToolTip(0, path)
         item.setIcon(0, self.folder_icon if folder else self.file_icon)
         if folder:
             item.setChildIndicatorPolicy(Row.ChildIndicatorPolicy.ShowIndicator)
+        else:
+            item.number(1, size)
+            item.setText(2, date_text(mtime))
         return item
 
     def _fill(self, item):
         if not item.childCount():
-            for path, folder in self.engine.children(item.path):
-                self._row(item, path, folder, ntpath.basename(path))
+            for path, folder, size, mtime in self.engine.children(self.backup()["id"], item.path):
+                self._row(item, path, folder, ntpath.basename(path), size, mtime)
 
-    def _picked(self, *_, keep=None):
-        old = self.dates.currentItem()
-        old = keep or (old.data(0, Row.PATH)["snapshot_id"] if old else None)
-        self.dates.clear()
-        paths = self.chosen()
-        # A whole drive letter can't be restored in one go.
-        if paths and not any(ntpath.dirname(p) == p for p in paths):
-            for i, r in enumerate(self.engine.dates_for(paths)):
-                here = r["drive_id"] in self.connected
-                row = Row(self.dates, [date_text(r["time"]),
-                                       r["drive_name"] + ("" if here else " (not connected)")])
-                row.setData(0, Row.PATH, dict(r))
-                row.number(2, r["size"])
-                if i == 0 or r["snapshot_id"] == old:
-                    self.dates.setCurrentItem(row)
+    def _open(self, item):
+        self.opened.setdefault(bool(self.text), set()).add(item.path.lower())
+        self._fill(item)
+
+    def _close(self, item):
+        self.opened.setdefault(bool(self.text), set()).discard(item.path.lower())
+
+    def _picked(self):
+        self.wanted = {p.lower() for p in self.chosen()}
         self._update()
 
     def _update(self, *_):
         for w in (self.where, self.browse):
             w.setEnabled(self.to_folder.isChecked())
-        row = self.dates.currentItem()
-        text, ready = "Choose files or folders, then a date.", False
-        paths = self.chosen()
-        if len(paths) > 1 and not row:
-            text = "No single backup holds all of these. Restore them separately."
-        if row:
-            pick = row.data(0, Row.PATH)
-            if pick["drive_id"] in self.connected:
-                name = (ntpath.basename(paths[0]) if len(paths) == 1
-                        else f"{len(paths)} items")
-                ready = True
-                text = (f"<b>{name}</b> can be restored once the current job finishes."
-                        if self.jobs.busy else f"Ready to restore <b>{name}</b> from {pick['drive_name']}.")
-            else:
-                text = f"<b style='color:{RED}'>Please plug in {pick['drive_name']}.</b>"
+        pick, paths = self.backup(), self.chosen()
+        text, ready = "Choose files or folders to restore from this backup.", False
+        if not pick:
+            text = ("No backup has a file or folder with that name." if self.text
+                    else "There are no backups yet.")
+        elif any(ntpath.dirname(p) == p for p in paths):
+            text = "A whole drive can't be restored in one go. Choose folders inside it."
+        elif paths and pick["drive_id"] not in self.connected:
+            text = f"<b style='color:{RED}'>Please plug in {pick['drive_name']}.</b>"
+        elif paths:
+            name = ntpath.basename(paths[0]) if len(paths) == 1 else f"{len(paths)} items"
+            ready = True
+            text = (f"<b>{name}</b> can be restored once the current job finishes."
+                    if self.jobs.busy else f"Ready to restore <b>{name}</b> as of "
+                    f"{date_text(pick['time'])}, from {pick['drive_name']}.")
+        here = {p.lower() for p in paths}
+        gone = sum(p not in here for p in self.wanted)
+        if pick and gone:
+            text += (f" <b>{gone} item{'' if gone == 1 else 's'} you chose "
+                     f"{'is' if gone == 1 else 'are'}n't in this backup.</b>")
         self.note.setText(text)
         self.go.setEnabled(ready and not self.jobs.busy)
 
@@ -216,7 +277,7 @@ class RestoreTab(QWidget):
 
     def restore(self):
         paths = self.chosen()
-        snapshot = self.dates.currentItem().data(0, Row.PATH)["snapshot_id"]
+        snapshot = self.backup()["id"]
         target, overwrite = None, False
         if self.to_folder.isChecked():
             base = self.where.text().strip()

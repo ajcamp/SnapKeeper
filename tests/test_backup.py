@@ -23,7 +23,7 @@ def test_snapshots_sizes_and_versions(bench):
     assert [v["snapshot_id"] for v in versions] == [second, first]
     assert len(e.versions(bench.src / "photos/p.jpg")) == 1
     bench.volumes.plugged.clear()       # still searchable when unplugged
-    assert e.search("P.JP") == [str(bench.src / "photos/p.jpg")]
+    assert [f.path for f in e.search("P.JP", e.snapshots()[0]["id"])] == [str(bench.src / "photos/p.jpg")]
     assert (root / "SnapKeeper/catalog.db").exists()
 
 

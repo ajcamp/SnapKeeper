@@ -72,6 +72,13 @@ def _under(folder):
     return base + "\\", base + "]"
 
 
+def _like(text):
+    """An SQL LIKE pattern for anything containing text."""
+    for ch in "\\%_":
+        text = text.replace(ch, "\\" + ch)
+    return f"%{text}%"
+
+
 class Engine:
     """One Engine per data folder. Long operations take an exclusive lock."""
 
@@ -453,15 +460,22 @@ class Engine:
         return self.db.all("SELECT * FROM snapshot_folders WHERE snapshot_id=? ORDER BY path",
                            snapshot_id)
 
-    def search(self, text, limit=500):
-        """Paths containing text, in any snapshot on any drive."""
-        for ch in "\\%_":
-            text = text.replace(ch, "\\" + ch)
-        return [r["path"] for r in self.db.all(
-            "SELECT DISTINCT v.path FROM versions v WHERE v.path LIKE ? ESCAPE '\\' AND EXISTS "
-            "(SELECT 1 FROM snapshots s WHERE s.drive_id=v.drive_id "
-            "AND s.seq BETWEEN v.first AND v.last) ORDER BY v.path LIMIT ?",
-            f"%{text}%", limit)]
+    def snapshots_with(self, text):
+        """Ids of the snapshots that have a path containing text."""
+        spans = {}
+        for r in self.db.all("SELECT DISTINCT drive_id, first, last FROM versions "
+                             "WHERE path LIKE ? ESCAPE '\\'", _like(text)):
+            spans.setdefault(r["drive_id"], []).append((r["first"], r["last"]))
+        return {s["id"] for s in self.snapshots() if s["seq"] is not None
+                and any(a <= s["seq"] <= b for a, b in spans.get(s["drive_id"], ()))}
+
+    def search(self, text, snapshot_id, limit=500):
+        """The files in a snapshot whose path contains text."""
+        snap = self._snapshot(snapshot_id)
+        return [CatalogFile(*r) for r in self.db.all(
+            "SELECT path, size, mtime FROM versions WHERE path LIKE ? ESCAPE '\\' AND drive_id=? "
+            "AND ? BETWEEN first AND last ORDER BY path LIMIT ?",
+            _like(text), snap["drive_id"], snap["seq"], limit)]
 
     def versions(self, path):
         """Every backed-up version of a file, newest first: which drive has it,
@@ -473,63 +487,32 @@ class Engine:
             "AND s.seq BETWEEN v.first AND v.last WHERE v.path=? "
             "GROUP BY v.drive_id, v.first ORDER BY epoch DESC", norm(path))
 
-    def children(self, path=None):
-        """[(full path, is_folder)] of what has ever been backed up directly
-        inside path, on any drive. None gives the drive letters. Hops from one
-        child to the next, so big folders below cost nothing."""
+    def children(self, snapshot_id, path=None):
+        """[(full path, is_folder, size, mtime)] of what a snapshot has directly
+        inside path; folders have no size or mtime. None gives the drive
+        letters. Hops from one child to the next, skipping what's deeper."""
+        snap = self._snapshot(snapshot_id)
         found = {}
         low, high = _under(path) if path else ("", "\U0010ffff")
-        for drive in self.db.all("SELECT id FROM drives"):
-            at, op = low, ">="
-            while True:
-                row = self.db.one(f"SELECT path FROM versions WHERE drive_id=? AND path{op}? "
-                                  "AND path<? ORDER BY path LIMIT 1", drive["id"], at, high)
-                if not row:
-                    break
-                full = row["path"]
-                name, below, _ = full[len(low):].partition("\\")
-                child = full[:len(low)] + name
-                if below:
-                    at, op = child + "]", ">="
-                else:
-                    at, op = full, ">"
-                found.setdefault((child.lower(), bool(below)),
-                                 (child + "\\" if below and not path else child, bool(below)))
+        at, op = low, ">="
+        while True:
+            row = self.db.one(
+                f"SELECT path, size, mtime FROM versions WHERE drive_id=? AND path{op}? AND path<? "
+                "AND ? BETWEEN first AND last ORDER BY path LIMIT 1",
+                snap["drive_id"], at, high, snap["seq"])
+            if not row:
+                break
+            full = row["path"]
+            name, below, _ = full[len(low):].partition("\\")
+            child = full[:len(low)] + name
+            if below:
+                found.setdefault(child.lower() + "\\",
+                                 (child if path else child + "\\", True, None, None))
+                at, op = child + "]", ">="
+            else:
+                found[child.lower()] = child, False, row["size"], row["mtime"]
+                at, op = full, ">"
         return sorted(found.values(), key=lambda c: (not c[1], c[0].lower()))
-
-    def dates(self, path):
-        """The snapshots that hold path, newest first, for choosing one to
-        restore. A file gets one row per version, a folder one per snapshot."""
-        rows = self.versions(path)
-        if rows:
-            return rows
-        low, high = _under(path)
-        return self.db.all(
-            "SELECT s.id AS snapshot_id, s.time, s.epoch, NULL AS size, d.id AS drive_id, "
-            "d.name AS drive_name FROM snapshots s JOIN drives d ON d.id=s.drive_id "
-            "WHERE EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=s.drive_id AND v.path>=? "
-            "AND v.path<? AND s.seq BETWEEN v.first AND v.last) ORDER BY s.epoch DESC", low, high)
-
-    def dates_for(self, paths):
-        """Like dates(), for several items: the snapshots that hold them all."""
-        if len(paths) == 1:
-            return self.dates(paths[0])
-        both, args = [], []
-        for path in paths:
-            both.append("EXISTS (SELECT 1 FROM versions v WHERE v.drive_id=s.drive_id AND s.seq "
-                        "BETWEEN v.first AND v.last AND v.path=?) OR EXISTS (SELECT 1 FROM "
-                        "versions v WHERE v.drive_id=s.drive_id AND s.seq BETWEEN v.first AND "
-                        "v.last AND v.path>=? AND v.path<?)")
-            args += [norm(path), *_under(path)]
-        found = None
-        for i, test in enumerate(both):     # one at a time: no limit on how many
-            ids = {r["id"] for r in self.db.all(
-                f"SELECT s.id FROM snapshots s WHERE {test}", *args[i * 3:i * 3 + 3])}
-            found = ids if found is None else found & ids
-        return [r for r in self.db.all(
-            "SELECT s.id AS snapshot_id, s.time, s.epoch, NULL AS size, d.id AS drive_id, "
-            "d.name AS drive_name FROM snapshots s JOIN drives d ON d.id=s.drive_id "
-            "ORDER BY s.epoch DESC") if r["snapshot_id"] in (found or ())]
 
     def folder_stats(self, path):
         """What the backups hold for a folder: dict with time, drive_name,

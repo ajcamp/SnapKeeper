@@ -31,6 +31,9 @@ it. Once a week it reads back a tenth of each drive's backups and test-restores 
 files. **List what isn't backed up** on the Folders tab writes names, sizes and dates to
 `data\review`, to look through for anything important.
 
+On the **Restore** tab, choose a backup on the left to see its files and folders on the
+right as they were then. Searching lists only the backups that have a match.
+
 ## Restoring without SnapKeeper
 
 Backups are ordinary restic repositories in `X:\SnapKeeper\repo` (or
