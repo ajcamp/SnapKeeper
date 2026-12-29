@@ -1,4 +1,5 @@
 """Start with: python -m snapkeeper [--hidden] [data folder]"""
+import ctypes
 import hashlib
 import sys
 import traceback
@@ -56,6 +57,8 @@ def offer_autostart(engine, window):
 def main():
     args = [a for a in sys.argv[1:] if a != "--hidden"]
     hidden = "--hidden" in sys.argv
+    # So the window shares a taskbar button with the pinned shortcut.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SnapKeeper")
     app = QApplication(sys.argv)
     app.setApplicationName("SnapKeeper")
     data = Path(args[0] if args else Path(__file__).resolve().parent.parent / "data").resolve()
