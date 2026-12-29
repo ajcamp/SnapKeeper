@@ -343,7 +343,7 @@ def test_sorting_the_folders(bench, window):
         tab.tree.header().sectionClicked.emit(col)
         return names()
     usual = names()
-    assert usual == ["docs", "alpha", "photos", "zebra"]
+    assert usual == ["alpha", "docs", "photos", "zebra"]     # docs is undecided
     pick(tab, src / "zebra")
     assert click(NAME) == ["alpha", "docs", "photos", "zebra"]
     assert [i.text(NAME) for i in tab.tree.selectedItems()] == ["zebra"]

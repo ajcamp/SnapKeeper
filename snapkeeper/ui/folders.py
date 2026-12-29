@@ -268,9 +268,7 @@ class FoldersTab(QWidget):
         if item.childCount():
             return
         found = self._subfolders(item.path)
-        # Undecided first, so they can't be missed.
-        for path in sorted(found, key=lambda p: (self.rules.state(p) != UNDECIDED
-                                                 or self.rules.has_rules_below(p), p.lower())):
+        for path in sorted(found, key=str.lower):
             self._row(item, path, os.path.basename(path))
         if self.order:
             item.sortChildren(*self.order)
